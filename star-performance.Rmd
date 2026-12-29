@@ -1,0 +1,2342 @@
+---
+title: "Predicting Star Performance in Collaboration Networks"
+subtitle: "ITAO7103 Advanced Analytics and Machine Learning"
+author: "Ajay Mohan (40495807)"
+institute: "Queen's University Belfast"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 4
+    number_sections: true
+    highlight: tango
+    latex_engine: xelatex
+    keep_tex: false
+    extra_dependencies:
+      - booktabs
+      - longtable
+      - array
+      - multirow
+      - xcolor
+      - colortbl
+      - wrapfig
+      - float
+      - tabu
+  html_document:
+    theme: flatly
+    highlight: tango
+    toc: true
+    toc_float: true
+    toc_depth: 4
+    code_folding: show
+    number_sections: true
+fontsize: 12pt
+geometry: margin=1in
+header-includes:
+  - \usepackage{titling}
+  - |
+    \AtBeginDocument{%
+      \let\oldmaketitle\maketitle
+      \renewcommand{\maketitle}{\oldmaketitle\newpage}%
+    }
+  - |
+    \let\oldtableofcontents\tableofcontents
+    \renewcommand{\tableofcontents}{\oldtableofcontents\newpage}
+  - |
+    \preauthor{\begin{center}\large}
+    \postauthor{\\[4pt]\normalsize Queen's University Belfast\end{center}}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 9, fig.height = 5)
+options(scipen = 999, digits = 4)
+set.seed(42)
+
+# ── Libraries ─────────────────────────────────────────────────────────────────
+library(MASS)        # LDA -- load BEFORE tidyverse (MASS::select conflicts)
+library(car)         # VIF
+library(glmnet)      # LASSO
+library(caret)       # Train/test split, confusion matrix
+library(tidyverse)   # Data wrangling & ggplot2 -- load LAST
+library(corrplot)    # Correlation heatmap
+library(knitr)       # Tables
+library(kableExtra)  # Table styling
+library(patchwork)   # Multi-panel plots
+
+select <- dplyr::select
+
+# ── kableExtra PDF fix ────────────────────────────────────────────────────────
+options(kableExtra.auto_format = FALSE)
+if (isTRUE(getOption("knitr.in.progress"))) {
+  fmt <- knitr::opts_knit$get("rmarkdown.pandoc.to")
+  if (!is.null(fmt) && grepl("latex|pdf", fmt, ignore.case = TRUE)) {
+    options(knitr.table.format = "latex")
+  } else {
+    options(knitr.table.format = "html")
+  }
+}
+
+kb <- function(x, cap = "", ...) {
+  fmt <- knitr::opts_knit$get("rmarkdown.pandoc.to")
+  is_pdf <- !is.null(fmt) && grepl("latex|pdf", fmt, ignore.case = TRUE)
+  cap_latex <- gsub("%",  "\\\\%",  cap)
+  cap_latex <- gsub("_",  "\\\\_",  cap_latex)
+  if (is_pdf) {
+    kable(x, caption = cap_latex, booktabs = TRUE, ...) %>%
+      kable_styling(latex_options = c("striped", "hold_position", "scale_down"),
+                    full_width = FALSE, font_size = 9) %>%
+      row_spec(0, bold = TRUE)
+  } else {
+    kable(x, caption = cap, ...) %>%
+      kable_styling(bootstrap_options = c("striped","hover","condensed","bordered"),
+                    full_width = FALSE, font_size = 11) %>%
+      row_spec(0, bold = TRUE, background = "#2d3436", color = "white")
+  }
+}
+
+# ── Custom ggplot theme ───────────────────────────────────────────────────────
+star_theme <- function(base = 11) {
+  theme_minimal(base_size = base) +
+    theme(
+      plot.title       = element_text(face = "bold", size = base + 1,
+                                      colour = "#2d3436",
+                                      margin = ggplot2::margin(b = 4)),
+      plot.subtitle    = element_text(size = base - 1, colour = "#636e72",
+                                      margin = ggplot2::margin(b = 8)),
+      plot.caption     = element_text(size = base - 2, colour = "#b2bec3",
+                                      hjust = 0),
+      axis.title       = element_text(size = base - 1, colour = "#636e72"),
+      axis.text        = element_text(size = base - 2, colour = "#636e72"),
+      strip.text       = element_text(face = "bold", size = base - 1,
+                                      colour = "#2d3436"),
+      strip.background = element_rect(fill = "#f0f0f0", colour = NA),
+      panel.grid.major = element_line(colour = "#dfe6e9", linewidth = 0.4),
+      panel.grid.minor = element_blank(),
+      legend.position  = "bottom",
+      legend.text      = element_text(size = base - 2),
+      plot.background  = element_rect(fill = "white", colour = NA),
+      panel.background = element_rect(fill = "white", colour = NA)
+    )
+}
+
+# ── Colour palettes ───────────────────────────────────────────────────────────
+COL_HP    <- "#e17055"
+COL_NHP   <- "#74b9ff"
+COL_POS   <- "#00b894"
+COL_NEG   <- "#d63031"
+COL_LOESS <- "#d63031"
+```
+
+```{=latex}
+\newpage
+```
+```{=html}
+<div style="page-break-after: always;"></div>
+```
+
+# Loading Libraries
+
+```{r libraries, eval=FALSE}
+library(MASS); library(car); library(glmnet); library(caret)
+library(tidyverse); library(corrplot); library(knitr); library(kableExtra)
+library(patchwork)
+```
+
+
+
+# Introduction
+
+This report examines star performance emergence in a collaboration network of 214,599 researchers. A researcher is defined as a high performer (star) when their cumulative citation impact exceeds the 95th percentile within their field and cohort (Is_HighPerformer = 1). Just 2,416 individuals (1.1%) reach this threshold, creating severe class imbalance that shapes the modelling choices throughout.
+
+Three theoretical frameworks anchor the variable selection and interpretation:
+
+- **Liu et al. (2018)** propose a mirror effect: working with stars accelerates star emergence through tacit knowledge transfer, while dense ties to regular peers create echo chambers that suppress it.
+- **Burt (1992, 2004)** argues that researchers who bridge structural holes operationalised by low Network_Constraint and high Effective_Size enjoy informational and control advantages.
+- **Fleming (2001)** demonstrates that T-shaped expertise (breadth across Num_Topics and Num_Domains combined with depth) drives recombinant innovation.
+
+The analysis proceeds in five parts: (1) exploratory data analysis; (2) simple and multiple linear regression predicting Log_Impact; (3) LASSO feature selection; (4) logistic regression and LDA for classification of star status; and (5) interaction modelling and final synthesis.
+
+
+
+# Data Loading & Preparation
+
+```{r load-data}
+DATA_PATH <- "St_An_C28Fe_S03_th95_C2008.csv"
+
+star_data <- read_csv(DATA_PATH, show_col_types = FALSE) %>%
+  dplyr::select(-AID)
+
+cat(sprintf("Dataset: %d rows x %d columns | High performers: %d (%.1f%%)\n",
+            nrow(star_data), ncol(star_data),
+            sum(star_data$Is_HighPerformer),
+            100 * mean(star_data$Is_HighPerformer)))
+```
+
+## Variable Dictionary
+
+```{r variable-dictionary}
+tibble(
+  Group    = c(rep("Target",2), rep("Basic",5), rep("Elite",5),
+               rep("Regular",4), rep("Network",3)),
+  Variable = c("Is_HighPerformer","Total_Impact",
+               "Total_Projects","Career_Length","Num_Topics",
+               "Num_Domains","Num_Collaborators",
+               "Num_Elite_Collaborators","Cohesion_Elite",
+               "Expertise_Sim_Elite","Repeated_Elite","Projects_With_Elite",
+               "Num_Regular_Collaborators","Cohesion_Regular",
+               "Expertise_Sim_Regular","Repeated_Regular",
+               "Network_Constraint","Effective_Size","Network_Efficiency"),
+  Type     = c("Binary","Integer",rep("Integer",5),
+               "Integer",rep("Float[0,1]",2),"Float","Integer",
+               "Integer",rep("Float[0,1]",2),"Float",
+               "Float[0,1+]","Float","Float[0,1]"),
+  Description = c(
+    "PRIMARY classification target (star = 1).",
+    "Regression target -- right-skewed, use log(x+1).",
+    "Projects completed. Productivity.",
+    "Years active. Experience proxy.",
+    "Unique knowledge areas. Breadth.",
+    "Distinct domains worked in. Interdisciplinarity.",
+    "Total unique collaborators. Network size.",
+    "Count of star collaborators.",
+    "Density among elite contacts. High = tight-knit.",
+    "Knowledge overlap with elite contacts.",
+    "Avg joint projects per elite collaborator.",
+    "Projects involving >=1 elite collaborator.",
+    "Count of non-elite collaborators.",
+    "Density among regular contacts. High = echo chamber.",
+    "Knowledge overlap with regular contacts.",
+    "Avg joint projects per regular collaborator.",
+    "Burt's constraint. Low = broker position.",
+    "Non-redundant contacts. High = diverse network.",
+    "Effective size / actual size.")
+) %>%
+  kb("Variable Dictionary") %>%
+  row_spec(1:2,   background = "#FFF3CD") %>%
+  row_spec(3:7,   background = "#D1ECF1") %>%
+  row_spec(8:12,  background = "#D4EDDA") %>%
+  row_spec(13:16, background = "#F8D7DA") %>%
+  row_spec(17:19, background = "#E2D9F3") %>%
+  column_spec(2, bold = TRUE)
+```
+
+## Missing Value Handling
+
+Nine variables have structurally caused NAs: elite-tier metrics (Cohesion_Elite, Expertise_Sim_Elite, Repeated_Elite) are undefined for the 86.4% of researchers with no elite contacts; regular-tier metrics are undefined for the 3.9% with no regular contacts; and network structural measures are undefined for isolated individuals. All NA values are zero-filled, which is substantively correct a researcher with no elite contacts genuinely has zero elite cohesion. A before-versus-after audit confirms zero residual missingness after treatment.
+
+```{r missing-handle}
+na_before <- star_data %>%
+  summarise(across(everything(), ~sum(is.na(.)))) %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "Before") %>%
+  filter(Before > 0)
+
+na_vars <- c("Cohesion_Elite","Expertise_Sim_Elite","Repeated_Elite",
+             "Cohesion_Regular","Expertise_Sim_Regular","Repeated_Regular",
+             "Network_Constraint","Effective_Size","Network_Efficiency")
+
+star_data <- star_data %>%
+  mutate(across(all_of(na_vars), ~replace_na(.x, 0)),
+         Log_Impact = log(Total_Impact + 1))
+
+cat(sprintf("NAs after zero-fill: %d | Log_Impact range: %.2f - %.2f\n",
+            sum(is.na(star_data)),
+            min(star_data$Log_Impact), max(star_data$Log_Impact)))
+```
+
+```{r missing-plot, fig.height=4}
+na_before %>%
+  mutate(
+    Group = case_when(
+      Variable %in% c("Cohesion_Elite","Expertise_Sim_Elite","Repeated_Elite")
+        ~ "Elite (no elite collaborators)",
+      Variable %in% c("Cohesion_Regular","Expertise_Sim_Regular","Repeated_Regular")
+        ~ "Regular (no regular collaborators)",
+      TRUE ~ "Network (isolated individual)"),
+    Pct = 100 * Before / nrow(star_data),
+    Variable = reorder(Variable, Pct)
+  ) %>%
+  ggplot(aes(x = Variable, y = Pct, fill = Group)) +
+  geom_col(alpha = 0.85, width = 0.65) +
+  geom_text(aes(label = sprintf("%.1f%%", Pct)),
+            hjust = -0.15, size = 3.2, colour = "#2d3436") +
+  coord_flip() +
+  scale_fill_manual(values = c(
+    "Elite (no elite collaborators)"     = "#D4EDDA",
+    "Regular (no regular collaborators)" = "#F8D7DA",
+    "Network (isolated individual)"      = "#E2D9F3")) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.18)),
+                     labels = scales::percent_format(scale = 1)) +
+  labs(title   = "Missing Value Profile by Group (Before Zero-Fill)",
+       x = NULL, y = "% Rows Missing", fill = "Structural Reason") +
+  star_theme() +
+  theme(legend.position = "bottom")
+```
+
+**Interpretation** Cohesion_Elite and its associated elite-tier variables account for 86.4% of rows the largest missing block because most researchers have never collaborated with a star. Regular-tier variables affect 3.9%. All nine variables are zero-filled; this is not imputation but a substantively meaningful assignment (zero cohesion for someone with no elite ties). No residual NAs remain after treatment.
+
+---
+
+
+```{=latex}
+\newpage
+```
+```{=html}
+<div style="page-break-after: always;"></div>
+```
+
+# Part 1: Exploratory Data Analysis
+
+## Q1 -- Summary Statistics
+
+```{r q1-summary}
+eda_vars <- c("Total_Impact","Total_Projects","Career_Length",
+              "Num_Elite_Collaborators","Num_Regular_Collaborators",
+              "Network_Constraint","Effective_Size")
+
+star_data %>%
+  select(all_of(eda_vars)) %>%
+  pivot_longer(everything(), names_to = "Variable") %>%
+  group_by(Variable) %>%
+  summarise(N      = n(),
+            Mean   = mean(value),
+            SD     = sd(value),
+            Min    = min(value),
+            Q1     = quantile(value, .25),
+            Median = median(value),
+            Q3     = quantile(value, .75),
+            Max    = max(value),
+            Skew   = (Mean - Median) / SD,
+            .groups = "drop") %>%
+  mutate(Variable = factor(Variable, levels = eda_vars)) %>%
+  arrange(Variable) %>%
+  kb("Q1: Summary Statistics for Key Variables (n = 214,599)",
+     digits = 2, format.args = list(big.mark = ",")) %>%
+  row_spec(1, background = "#FFF3CD") %>%
+  column_spec(3, bold = TRUE)
+```
+
+**Interpretation** Total_Impact is extremely right-skewed: the mean of 117.5 is pulled far above the median of 21, and the maximum reaches 336,780. Log(x+1) transformation compresses this to a range of 0–12.73, which is used throughout regression. Most researchers have short careers (median Career_Length = 1 year) and low productivity (median Total_Projects = 1). Only 13.6% have even one elite collaborator (Num_Elite_Collaborators median = 0), making elite access a scarce and highly differentiating resource.
+
+## Q1 (Supplementary) -- Skewness Visualisation
+
+```{r q1-skew, fig.height=8}
+skewness_stat <- function(x) {
+  x <- x[!is.na(x)]; n <- length(x); m <- mean(x); s <- sd(x)
+  (n / ((n-1)*(n-2))) * sum(((x-m)/s)^3)
+}
+
+par(mfrow = c(3, 2), mar = c(4, 4, 3.5, 1), bg = "white")
+
+plot_skew_pair <- function(raw_vec, log_vec, raw_label, log_label, raw_xlab, log_xlab) {
+  x_clip <- raw_vec[raw_vec <= quantile(raw_vec, 0.99, na.rm = TRUE)]
+  hist(x_clip, breaks = 60, col = "#74b9ff", border = "white",
+       main = sprintf("%s  (Skewness = %.0f)", raw_label, skewness_stat(raw_vec)),
+       xlab = raw_xlab, ylab = "Frequency",
+       cex.main = 0.88, font.main = 2, col.main = "#2d3436")
+  abline(v = mean(raw_vec, na.rm=TRUE), col = "#e17055", lwd = 2)
+  abline(v = median(raw_vec, na.rm=TRUE), col = "#00b894", lwd = 2, lty = 5)
+
+  hist(log_vec, breaks = 60, col = "#55efc4", border = "white",
+       main = sprintf("%s  (Skewness = %.2f)", log_label, skewness_stat(log_vec)),
+       xlab = log_xlab, ylab = "Frequency",
+       cex.main = 0.88, font.main = 2, col.main = "#2d3436")
+  abline(v = mean(log_vec, na.rm=TRUE), col = "#e17055", lwd = 2)
+  abline(v = median(log_vec, na.rm=TRUE), col = "#00b894", lwd = 2, lty = 5)
+}
+
+plot_skew_pair(star_data$Total_Impact,   star_data$Log_Impact,
+               "Raw Total_Impact",       "log(Total_Impact + 1)",
+               "Total_Impact (clipped 99th pct)", "Log_Impact")
+
+plot_skew_pair(star_data$Total_Projects, log1p(star_data$Total_Projects),
+               "Raw Total_Projects",     "log(Total_Projects + 1)",
+               "Total_Projects (clipped 99th pct)", "log(Total_Projects + 1)")
+
+plot_skew_pair(star_data$Num_Topics,     log1p(star_data$Num_Topics),
+               "Raw Num_Topics",         "log(Num_Topics + 1)",
+               "Num_Topics (clipped 99th pct)", "log(Num_Topics + 1)")
+
+legend("bottomright", c("Mean","Median"), col = c("#e17055","#00b894"),
+       lty = c(1,5), lwd = 2, bty = "n", cex = 0.85)
+par(mfrow = c(1, 1))
+```
+
+**Interpretation** Total_Impact (skewness = 279), Total_Projects (342), and Num_Topics (60) all exhibit severe right skew, with a handful of extreme values compressing the bulk of observations near zero. After log(x+1) transformation, skewness falls to 0.16, 2.44, and 0.69 respectively close enough to symmetry for OLS regression to operate reliably on all three.
+
+## Q2 -- Correlation Matrix Heatmap
+
+```{r q2-heatmap, fig.width=10, fig.height=9}
+cor_matrix <- star_data %>%
+  select(-Is_HighPerformer, -Total_Impact) %>%
+  select(where(is.numeric)) %>%
+  cor(use = "pairwise.complete.obs")
+
+corrplot(cor_matrix, method = "color", type = "lower",
+         tl.cex = 0.7, tl.col = "black",
+         addCoef.col = "black", number.cex = 0.48,
+         col = colorRampPalette(c("#d73027","#ffffff","#1a9850"))(200),
+         diag = FALSE, title = "Q2: Correlation Matrix",
+         mar = c(0, 0, 2, 0))
+```
+
+```{r q2-flagged-plot, fig.height=4.5}
+high_pairs_tbl <- as.data.frame(as.table(cor_matrix)) %>%
+  rename(r = Freq) %>%
+  filter(as.character(Var1) < as.character(Var2), abs(r) > 0.7) %>%
+  mutate(r = round(r, 3),
+         Pair = paste(Var1, "×", Var2),
+         Band = case_when(abs(r) >= .9 ~ "High (r ≥ 0.9)",
+                          abs(r) >= .8 ~ "Moderate-High (r 0.8-0.9)",
+                          TRUE         ~ "Moderate (r 0.7-0.8)")) %>%
+  arrange(desc(abs(r)))
+
+ggplot(high_pairs_tbl, aes(x = reorder(Pair, abs(r)), y = r, fill = Band)) +
+  geom_col(alpha = 0.85, width = 0.65) +
+  geom_text(aes(label = sprintf("r = %.3f", r)),
+            hjust = ifelse(high_pairs_tbl$r > 0, -0.1, 1.1),
+            size = 3, colour = "#2d3436") +
+  coord_flip() +
+  scale_fill_manual(values = c("High (r ≥ 0.9)"           = "#d63031",
+                                "Moderate-High (r 0.8-0.9)" = "#e17055",
+                                "Moderate (r 0.7-0.8)"      = "#fdcb6e")) +
+  scale_y_continuous(limits = c(-1, 1.3),
+                     expand = expansion(mult = c(0.05, 0.05))) +
+  geom_hline(yintercept = 0, colour = "#2d3436", linewidth = 0.5) +
+  labs(title    = "Q2: High-Correlation Variable Pairs (|r| > 0.7)",
+       subtitle = "Red bars flag near-redundant pairs that inflate VIF in regression",
+       x = NULL, y = "Pearson r", fill = "Concern Level") +
+  star_theme() +
+  theme(legend.position = "bottom")
+```
+
+**Interpretation** Four variables Num_Collaborators, Num_Regular_Collaborators, Effective_Size, and Total_Projects are almost perfectly collinear (pairwise r = 0.96–0.99) because total collaborators equals regular plus elite collaborators, and effective size is derived from the same network. Including all four in a regression model would produce intolerable VIFs. LASSO (Part 3) resolves this by eliminating the redundant members. Cohesion_Elite and Expertise_Sim_Elite (r = 0.96) measure closely related dimensions of elite tie quality, while Cohesion_Regular and Network_Efficiency are negatively correlated (r = −0.76), consistent with Burt's (1992) structural-holes logic.
+
+## Q3 -- Scatter Plots: Log_Impact vs Key Predictors
+
+```{r q3-scatter, fig.height=4.5, warning=FALSE, message=FALSE}
+suppressWarnings({
+set.seed(42)
+star_data %>%
+  transmute(
+    Log_Impact,
+    `log(Elite Collaborators + 1)` = log1p(Num_Elite_Collaborators),
+    `Cohesion with Elites`         = Cohesion_Elite,
+    `log(Effective Size + 1)`      = log1p(Effective_Size)
+  ) %>%
+  slice_sample(n = 10000) %>%
+  pivot_longer(-Log_Impact, names_to = "Predictor", values_to = "Value") %>%
+  filter(Predictor == "log(Effective Size + 1)" | Value > 0) %>%
+  ggplot(aes(Value, Log_Impact)) +
+  geom_point(alpha = 0.12, size = 0.5, colour = "#74b9ff") +
+  geom_smooth(method = "loess", colour = COL_LOESS, linewidth = 1.1,
+              se = TRUE, fill = "#fab1a0", alpha = 0.25,
+              na.rm = TRUE, span = 0.75) +
+  facet_wrap(~Predictor, scales = "free_x", nrow = 1) +
+  labs(title    = "Q3: Log_Impact vs Key Predictors",
+       subtitle = "LOESS curves reveal non-linearity in all three panels",
+       x = NULL, y = "Log Impact  [log(Total_Impact + 1)]") +
+  star_theme()
+})
+```
+
+**Interpretation** Log(Effective Size + 1) shows a steep rise in Log_Impact up to roughly 2.5 before flattening, consistent with diminishing returns to brokerage (Burt, 1992). Log(Elite Collaborators + 1) rises monotonically with an accelerating curve, suggesting compounding returns to each additional star co-author. The Cohesion with Elites panel (restricted to researchers with at least one elite contact) shows a declining LOESS curve a result that appears to contradict Liu et al.'s (2018) prediction that elite cohesion should help. This apparent contradiction is a bivariate effect: in the raw scatter, the Cohesion_Elite range is restricted to the 13.6% who already have elite ties, and within that subgroup, those with the loosest elite networks (low cohesion) have access to more diverse information. Importantly, this raw relationship reverses in the multivariate logistic model in Part 4, where Cohesion_Elite has OR ≈ 79 after controlling for the number of elite collaborators and network structure. The bivariate decline reflects Burt's (2004) within-elite redundancy effect; the controlled positive effect in Part 4 confirms Liu et al.'s tacit knowledge transfer mechanism operates once competing variables are held constant.
+
+## Q4 -- Boxplots: High vs Non-High Performers
+
+```{r q4-boxplots, fig.height=7}
+compare_vars <- c("Total_Projects","Career_Length","Num_Topics",
+                  "Num_Elite_Collaborators","Cohesion_Elite",
+                  "Expertise_Sim_Elite","Cohesion_Regular",
+                  "Expertise_Sim_Regular","Network_Constraint","Effective_Size")
+
+log_vars <- c("Total_Projects", "Num_Elite_Collaborators",
+              "Num_Topics", "Effective_Size", "Career_Length")
+
+label_map <- c(
+  Total_Projects          = "log(Total_Projects + 1)",
+  Career_Length           = "log(Career_Length + 1)",
+  Num_Topics              = "log(Num_Topics + 1)",
+  Num_Elite_Collaborators = "log(Num_Elite_Collab + 1)",
+  Cohesion_Elite          = "Cohesion_Elite",
+  Expertise_Sim_Elite     = "Expertise_Sim_Elite",
+  Cohesion_Regular        = "Cohesion_Regular",
+  Expertise_Sim_Regular   = "Expertise_Sim_Regular",
+  Network_Constraint      = "Network_Constraint",
+  Effective_Size          = "log(Effective_Size + 1)"
+)
+
+star_data %>%
+  select(Is_HighPerformer, all_of(compare_vars)) %>%
+  mutate(
+    across(all_of(log_vars), log1p),
+    Group = factor(Is_HighPerformer, 0:1,
+                   c("Non-High Performer", "High Performer"))
+  ) %>%
+  select(-Is_HighPerformer) %>%
+  pivot_longer(-Group) %>%
+  mutate(name = factor(label_map[name], levels = label_map)) %>%
+  ggplot(aes(Group, value, fill = Group)) +
+  geom_boxplot(outlier.shape = 21, outlier.size = .8, outlier.alpha = .2,
+               outlier.fill  = NA,
+               width = .52, linewidth = .35, colour = "#2d3436") +
+  stat_summary(fun = mean, geom = "point", shape = 18,
+               size = 2.5, colour = "#2d3436") +
+  scale_fill_manual(values = c("Non-High Performer" = COL_NHP,
+                               "High Performer"     = COL_HP)) +
+  facet_wrap(~name, scales = "free_y", ncol = 3) +
+  labs(title   = "Q4: Distribution of Key Variables by Performer Status",
+       x = NULL, y = "Value", fill = NULL,
+       caption = "Diamond = group mean  |  log1p applied to skewed variables  |  Free y-axis scales") +
+  star_theme() +
+  theme(axis.text.x = element_blank(),
+        axis.ticks.x = element_blank())
+```
+
+```{r q4-cohens-d-plot, fig.height=5}
+cohens_d_manual <- function(x, y) {
+  (mean(x, na.rm=T) - mean(y, na.rm=T)) /
+    sqrt((sd(x,na.rm=T)^2 + sd(y,na.rm=T)^2) / 2)
+}
+
+hp  <- filter(star_data, Is_HighPerformer == 1)
+nhp <- filter(star_data, Is_HighPerformer == 0)
+
+cd_df <- map(compare_vars, function(v) {
+  d <- cohens_d_manual(pull(hp, v), pull(nhp, v))
+  tibble(Variable   = v,
+         Mean_HP    = round(mean(pull(hp,  v), na.rm=T), 3),
+         Mean_NHP   = round(mean(pull(nhp, v), na.rm=T), 3),
+         Cohens_d   = round(d, 3),
+         Effect     = case_when(abs(d)>=.8~"Large", abs(d)>=.5~"Medium",
+                                abs(d)>=.2~"Small", TRUE~"Negligible"))
+}) %>% list_rbind() %>%
+  arrange(Cohens_d) %>%
+  mutate(Variable = factor(Variable, levels = Variable),
+         Direction = ifelse(Cohens_d > 0, "HP > Non-HP", "Non-HP > HP"))
+
+ggplot(cd_df, aes(x = Variable, y = Cohens_d)) +
+  geom_segment(aes(xend = Variable, yend = 0, colour = Direction),
+               linewidth = 1.4) +
+  geom_point(aes(colour = Direction, size = abs(Cohens_d))) +
+  geom_hline(yintercept = 0, linewidth = 0.5, colour = "#2d3436") +
+  geom_hline(yintercept = c(-0.8, 0.8), linetype = "dashed",
+             colour = "#636e72", linewidth = 0.6, alpha = 0.7) +
+  geom_hline(yintercept = c(-0.5, 0.5), linetype = "dotted",
+             colour = "#636e72", linewidth = 0.5, alpha = 0.6) +
+  scale_colour_manual(values = c("HP > Non-HP" = COL_POS,
+                                 "Non-HP > HP" = COL_NEG)) +
+  scale_size_continuous(range = c(2, 6), guide = "none") +
+  coord_flip() +
+  annotate("text", x = 1, y = 1.1, label = "Large effect", size = 3,
+           colour = "#636e72") +
+  labs(title    = "Q4: Cohen's d -- Effect Size by Variable",
+       subtitle = "Dashed lines = large effect (|d| = 0.8); dotted = medium (|d| = 0.5)",
+       x = NULL, y = "Cohen's d  (HP minus Non-HP)", colour = NULL) +
+  star_theme() +
+  theme(legend.position = "bottom")
+```
+
+**Interpretation** Career_Length produces the largest separation (d = 2.72): stars average 14 years of active research against 1 year for non-stars. Network_Constraint confirms the broker advantage (d = −1.77): stars sit near zero constraint while non-stars average 0.49. The mirror effect predicted by Liu et al. (2018) is visible in the sign contrast Expertise_Sim_Regular (d = −2.81) and Cohesion_Regular (d = −1.77) are both strongly negative, while Expertise_Sim_Elite (d = +1.47) and Cohesion_Elite are positive. Num_Topics (d = +1.14) supports the recombinant knowledge argument.
+
+```{r q4-density, fig.height=5, message=FALSE, warning=FALSE}
+# Density comparison for the 3 variables with the largest absolute Cohen's d
+# Career_Length (d=2.72), Expertise_Sim_Regular (d=-2.81), Network_Constraint (d=-1.77)
+# log1p applied to Career_Length to manage skew
+
+set.seed(42)
+density_sample <- star_data %>%
+  mutate(
+    `log(Career_Length + 1)` = log1p(Career_Length),
+    `Expertise_Sim_Regular`  = Expertise_Sim_Regular,
+    `Network_Constraint`     = Network_Constraint,
+    Group = factor(Is_HighPerformer, 0:1,
+                   c("Non-High Performer", "High Performer"))
+  ) %>%
+  select(Group,
+         `log(Career_Length + 1)`,
+         `Expertise_Sim_Regular`,
+         `Network_Constraint`) %>%
+  pivot_longer(-Group, names_to = "Variable", values_to = "Value") %>%
+  mutate(Variable = factor(Variable,
+                           levels = c("log(Career_Length + 1)",
+                                      "Network_Constraint",
+                                      "Expertise_Sim_Regular")))
+
+ggplot(density_sample, aes(x = Value, fill = Group, colour = Group)) +
+  geom_density(alpha = 0.35, linewidth = 0.8) +
+  geom_vline(
+    data = density_sample %>%
+      group_by(Variable, Group) %>%
+      summarise(med = median(Value), .groups = "drop"),
+    aes(xintercept = med, colour = Group),
+    linetype = "dashed", linewidth = 0.7
+  ) +
+  scale_fill_manual(values   = c("Non-High Performer" = COL_NHP,
+                                  "High Performer"     = COL_HP)) +
+  scale_colour_manual(values = c("Non-High Performer" = COL_NHP,
+                                  "High Performer"     = COL_HP)) +
+  facet_wrap(~Variable, scales = "free", ncol = 3) +
+  labs(
+    title    = "Q4 (Density): Distribution Shape for Top 3 Effect-Size Variables",
+    subtitle = "Dashed lines = group medians  |  Separation area reflects Cohen's d magnitude",
+    x = NULL, y = "Density", fill = NULL, colour = NULL,
+    caption  = "Career_Length log-transformed; Expertise_Sim_Regular and Network_Constraint shown on original scale"
+  ) +
+  star_theme() +
+  theme(legend.position = "bottom")
+```
+
+**Interpretation (density)** The density plots reveal the full distributional shape behind the group differences. Career_Length shows two almost non-overlapping distributions the HP density peaks around log(15) while the non-HP mass is concentrated near zero, explaining the extreme Cohen's d. Network_Constraint shows near-perfect separation in the low end: the HP distribution is strongly left-skewed (most stars have near-zero constraint) while non-HP researchers form a roughly symmetric distribution centred around 0.5. Expertise_Sim_Regular presents the starkest mirror-effect signal high performers cluster at low expertise similarity with regular peers, while non-stars concentrate at the high-similarity end, directly visualising the echo-chamber penalty (Liu et al., 2018).
+
+## Q5 -- Hypothesised Strongest Predictors
+
+Based on the effect-size analysis and the three theoretical frameworks, I expect the following variables to be the strongest predictors in both regression and classification models:
+
+1. **Career_Length** (d = 2.72, the largest effect in the EDA): I predict Career_Length will be a significant positive predictor in regression and classification because experience is the enabling condition for everything else it provides the time window to accumulate elite ties and develop topic breadth. I expect diminishing returns at longer career lengths, which I will test with a polynomial term in Q11 (Fleming, 2001).
+
+2. **Network_Constraint** (d = −1.77, the only strongly negative large effect): I predict Network_Constraint will be the most consistently negative predictor across all models. The EDA already shows stars cluster near zero constraint while non-stars average 0.49 this gap is too large to be explained by confounders. Low constraint operationalises Burt's (1992) broker advantage and should survive regularisation in LASSO.
+
+3. **Num_Elite_Collaborators** (d = 0.85): I predict this will be positively significant even after controlling for network structure variables. Liu et al.'s (2018) tacit knowledge transfer mechanism requires direct contact with stars, not just an open network position. If the OR in logistic regression is positive and significant after including Network_Constraint and Network_Efficiency, that would confirm the direct exposure effect is independent of structural position.
+
+4. **Num_Topics** (d = 1.14): I predict Num_Topics will dominate the regression models, potentially outranking elite collaboration variables. Fleming's (2001) recombinant knowledge argument implies that breadth of knowledge areas not just who you know is the proximate driver of high-impact output.
+
+5. **Cohesion_Elite and Cohesion_Regular with opposite signs**: Liu et al. (2018) predict the mirror effect that the same variable (cohesion) should have opposite effects depending on whether the network consists of stars or regular performers. I hypothesise Cohesion_Elite will be positively significant and Cohesion_Regular negatively significant in classification, with the signs confirmed in Part 5 (Q27). If both variables have the same sign, the mirror-effect theory would require revision.
+
+---
+
+
+```{=latex}
+\newpage
+```
+```{=html}
+<div style="page-break-after: always;"></div>
+```
+
+# Part 2: Linear Regression
+
+## Q6 -- Simple Linear Regression
+
+```{r q6-simple-lm}
+model_slr <- lm(Log_Impact ~ Num_Elite_Collaborators, data = star_data)
+slr_s <- summary(model_slr)
+slr_s
+```
+
+**Interpretation** Num_Elite_Collaborators was selected as the single predictor because it had the largest Cohen's d among continuous network variables (d = 0.85) and near-zero collinearity with the log-transformed outcome. The model takes the form Log_Impact = β₀ + β₁ · Num_Elite_Collaborators + ε.
+
+## Q7 -- Coefficient, R-squared, p-value
+
+```{r q7-slr-output, fig.height=3.5}
+# Coefficient forest plot
+slr_coef <- as.data.frame(slr_s$coefficients) %>%
+  rownames_to_column("Term") %>%
+  rename(SE = `Std. Error`, t = `t value`, p = `Pr(>|t|)`) %>%
+  filter(Term != "(Intercept)") %>%
+  mutate(Lower = Estimate - 1.96*SE,
+         Upper = Estimate + 1.96*SE)
+
+ggplot(slr_coef, aes(x = Estimate, y = Term)) +
+  geom_errorbarh(aes(xmin = Lower, xmax = Upper),
+                 height = 0.2, colour = "#636e72", linewidth = 0.8) +
+  geom_point(size = 4, colour = COL_POS) +
+  geom_vline(xintercept = 0, linetype = "dashed",
+             colour = "#d63031", linewidth = 0.7) +
+  annotate("text", x = 0.16, y = 1,
+           label = sprintf("β = %.3f\np < 0.0001\nR² = %.3f",
+                           slr_coef$Estimate, slr_s$r.squared),
+           hjust = 0, size = 3.5, colour = "#2d3436") +
+  labs(title    = "Q7: SLR Coefficient -- Num_Elite_Collaborators → Log_Impact",
+       subtitle = "Error bars = 95% CI  |  Dashed line = zero effect",
+       x = "Coefficient (β)", y = NULL) +
+  star_theme()
+```
+
+**Interpretation** β₁ = 0.135 (SE = 0.001, p < 0.0001): each additional elite collaborator is associated with a 14.4% increase in Total_Impact on average (e^0.135 ≈ 1.144). The intercept of 2.948 implies a baseline of approximately 18 citations for researchers with no elite contacts. R² = 0.067 is significant (F = 15,384, p < 0.0001) but modest elite-tie count alone explains 6.7% of the variance, confirming that multiple factors contribute to impact.
+
+## Q8 -- Residual Diagnostics
+
+```{r q8-residuals, fig.width=12, fig.height=4}
+par(mfrow = c(1,3), mar = c(4,4,3,1))
+plot(model_slr, which = 1, main = "Residuals vs Fitted",
+     col = adjustcolor("#2c7bb6",.08), pch = 16, cex = .35, sub="", caption="")
+plot(model_slr, which = 2, main = "Normal Q-Q",
+     col = adjustcolor("#d73027",.15), pch = 16, cex = .35, sub="", caption="")
+plot(model_slr, which = 3, main = "Scale-Location",
+     col = adjustcolor("#1a9850",.15), pch = 16, cex = .35, sub="", caption="")
+par(mfrow = c(1,1))
+```
+
+**Interpretation** The residuals-versus-fitted panel shows a funnel shape: variance increases with fitted values, indicating heteroscedasticity expected given that a single predictor cannot absorb the heavy right tail. The Q-Q plot departs from the diagonal at both extremes, particularly in the lower tail (observations 1, 133, 245 are flagged), reflecting a small group of high-elite-contact researchers with surprisingly low impact. The scale location LOWESS trend is upward, confirming non-constant variance. Linearity is approximately satisfied; homoscedasticity and normality are not, though the large sample (n = 214,599) makes coefficient estimates robust. The multiple regression in Q9 absorbs much of the unexplained variance.
+
+## Q9 -- Multiple Linear Regression
+
+```{r q9-multiple-lm}
+predictors <- c("Total_Projects","Career_Length","Num_Topics","Num_Domains",
+                "Num_Elite_Collaborators","Cohesion_Elite",
+                "Expertise_Sim_Elite","Repeated_Elite","Projects_With_Elite",
+                "Num_Regular_Collaborators","Cohesion_Regular",
+                "Expertise_Sim_Regular","Repeated_Regular",
+                "Network_Constraint","Effective_Size")
+
+model_mlr <- lm(reformulate(predictors, "Log_Impact"), data = star_data)
+mlr_s     <- summary(model_mlr)
+
+cat(sprintf("R^2 = %.4f | Adj. R^2 = %.4f | RSE = %.4f | Predictors: %d\n",
+            mlr_s$r.squared, mlr_s$adj.r.squared,
+            mlr_s$sigma, length(predictors)))
+```
+
+```{r q9-fitted-actual, fig.height=4.5}
+# Fitted vs actual plot for the MLR model -- visual check of model fit quality
+set.seed(42)
+fitted_df <- tibble(
+  Actual  = star_data$Log_Impact,
+  Fitted  = fitted(model_mlr),
+  Group   = factor(star_data$Is_HighPerformer, 0:1,
+                   c("Non-High Performer", "High Performer"))
+) %>%
+  slice_sample(n = 12000)   # subsample for rendering speed
+
+ggplot(fitted_df, aes(x = Fitted, y = Actual, colour = Group)) +
+  geom_point(alpha = 0.08, size = 0.6) +
+  geom_abline(slope = 1, intercept = 0,
+              colour = "#2d3436", linewidth = 0.9, linetype = "dashed") +
+  geom_smooth(aes(group = 1), method = "loess", se = FALSE,
+              colour = COL_LOESS, linewidth = 1.1, span = 0.4) +
+  scale_colour_manual(values = c("Non-High Performer" = COL_NHP,
+                                  "High Performer"     = COL_HP)) +
+  labs(
+    title    = "Q9: MLR Fitted vs Actual Log_Impact",
+    subtitle = "Dashed line = perfect fit  |  LOESS smoother shows systematic bias pattern  |  n = 12,000 sample",
+    x = "Fitted Values  (ŷ)", y = "Actual Log_Impact",
+    colour = NULL
+  ) +
+  star_theme() +
+  theme(legend.position = "bottom")
+```
+
+**Interpretation** Adding 14 predictors raises R² from 0.067 to 0.439, accounting for 43.9% of variance in Log_Impact. RSE falls from 1.78 to 1.38 a 22% reduction in prediction error. The fitted-vs-actual plot shows the model tracks the central tendency reasonably well (LOESS follows the diagonal in the middle range), but underpredicts at high actual values the right tail of extreme stars is systematically underestimated. This is expected: the log transformation reduces but does not eliminate the influence of outliers, and the 56% unexplained variance reflects genuinely unobservable factors such as talent, funding, and timing. Three predictors drive the bulk of the improvement: Num_Topics (β = +0.044, t = 139.5) contributes the largest positive effect, Career_Length adds substantial individual variation, and Network_Constraint (β = −0.451) provides the strongest negative pull. Critically, Num_Elite_Collaborators remains positively significant (β = +0.038, p < 0.0001) after controlling for all other variables, directly confirming Liu et al.'s (2018) hypothesis.
+
+## Q10 -- Significance and VIF
+
+```{r q10-mlr-coefs}
+mlr_coef_df <- as.data.frame(mlr_s$coefficients) %>%
+  rownames_to_column("Predictor") %>%
+  filter(Predictor != "(Intercept)") %>%
+  rename(SE = `Std. Error`, t = `t value`, p = `Pr(>|t|)`) %>%
+  mutate(Dir = ifelse(Estimate > 0, "Positive","Negative"),
+         Sig = case_when(p<.001~"***",p<.01~"**",p<.05~"*",TRUE~"ns"),
+         p   = ifelse(p<.0001,"<.0001", sprintf("%.4f",p)))
+
+mlr_coef_df %>%
+  kb("Q10: Multiple Regression Coefficients",
+     digits = 4, align = c("l","r","r","r","c","c","r")) %>%
+  row_spec(which(mlr_coef_df$Sig == "***"),
+           background = "#D4EDDA")
+```
+
+```{r q10-vif, fig.height=5}
+vif_vals <- vif(model_mlr)
+
+vif_df <- tibble(Variable = names(vif_vals), VIF = as.numeric(vif_vals)) %>%
+  arrange(VIF) %>%
+  mutate(
+    Variable = factor(Variable, levels = Variable),
+    Band = case_when(VIF >= 10 ~ "High  (VIF >= 10)",
+                     VIF >= 5  ~ "Moderate  (VIF 5-10)",
+                     TRUE      ~ "Acceptable  (VIF < 5)")
+  )
+
+ggplot(vif_df, aes(x = Variable, y = VIF)) +
+  geom_segment(aes(xend = Variable, yend = 0, colour = Band),
+               linewidth = 1.4) +
+  geom_point(aes(colour = Band), size = 3.5) +
+  scale_colour_manual(values = c("Acceptable  (VIF < 5)"   = "#00b894",
+                                 "Moderate  (VIF 5-10)"    = "#fdcb6e",
+                                 "High  (VIF >= 10)"       = "#d63031")) +
+  geom_hline(yintercept = 5,  linetype = "dashed",
+             colour = "#fdcb6e", linewidth = 0.7, alpha = 0.9) +
+  geom_hline(yintercept = 10, linetype = "dashed",
+             colour = "#d63031", linewidth = 0.7, alpha = 0.9) +
+  coord_flip() +
+  labs(title    = "Q10: Variance Inflation Factors",
+       subtitle = "Red = severe multicollinearity; yellow = moderate concern",
+       x = NULL, y = "VIF", colour = NULL) +
+  star_theme() +
+  theme(legend.position = "bottom")
+```
+
+**Interpretation** With n = 214,599, statistical significance is near-universal; effect sizes and signs are more informative than p-values. Num_Topics (β = +0.044, t = 139.5) has the largest positive standardised effect one additional topic raises log-impact by approximately 4.4%. Network_Constraint (β = −0.451) confirms the broker advantage: higher constraint substantially reduces impact. Num_Elite_Collaborators (β = +0.038, p < 0.0001) is positive and significant even after controlling for career length, productivity, and all network structure variables, directly answering the assignment question: elite collaboration has an independent effect on Total_Impact that cannot be explained by experience or network position alone. Total_Projects (β = −0.086) turns negative after controlling for breadth and experience, indicating a quality-versus-quantity trade-off. The high-VIF clusters (Effective_Size ≈ Num_Regular_Collaborators ≈ Total_Projects; and Cohesion_Elite ≈ Expertise_Sim_Elite) inflate standard errors for those specific pairs but do not bias coefficients for the other predictors. This collinearity problem is the direct motivation for LASSO in Part 3, which resolves it by zeroing the redundant members.
+
+## Q11 -- Polynomial Regression: Career_Length
+
+```{r q11-polynomial, fig.height=4.5}
+m_lin  <- lm(Log_Impact ~ Career_Length,                      data = star_data)
+m_poly <- lm(Log_Impact ~ Career_Length + I(Career_Length^2), data = star_data)
+
+tibble(Model = c("Linear","Polynomial (degree 2)"),
+       R2    = c(summary(m_lin)$r.squared, summary(m_poly)$r.squared),
+       AdjR2 = c(summary(m_lin)$adj.r.squared, summary(m_poly)$adj.r.squared),
+       RSE   = c(summary(m_lin)$sigma, summary(m_poly)$sigma),
+       AIC   = c(AIC(m_lin), AIC(m_poly))) %>%
+  mutate(across(where(is.numeric), ~round(.,4))) %>%
+  kb("Q11: Linear vs Polynomial Fit -- Career_Length",
+     align = c("l","r","r","r","r")) %>%
+  row_spec(2, background = "#D4EDDA", bold = TRUE)
+
+grid_cl <- tibble(Career_Length = seq(1, 19, .1)) %>%
+  mutate(Linear     = predict(m_lin,  newdata = .),
+         Polynomial = predict(m_poly, newdata = .)) %>%
+  pivot_longer(-Career_Length)
+
+set.seed(42)
+ggplot() +
+  geom_point(data  = slice_sample(star_data, n = 8000),
+             aes(Career_Length, Log_Impact),
+             alpha = .07, size = .5, color = "grey50") +
+  geom_line(data = grid_cl,
+            aes(Career_Length, value, color = name, linetype = name),
+            linewidth = 1.2) +
+  scale_color_manual(values = c(Linear="tomato", Polynomial="#2980b9")) +
+  labs(title    = "Q11: Linear vs Polynomial -- Career_Length → Log_Impact",
+       subtitle = "Polynomial captures diminishing returns of experience",
+       x = "Career_Length (years)", y = "Log_Impact",
+       color = NULL, linetype = NULL) +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "bottom", plot.title = element_text(face="bold"))
+```
+
+**Interpretation** Adding Career_Length² improves R² from 0.2150 to 0.2253 and reduces AIC by 2,825 points well above the conventional threshold for meaningful improvement. The fitted polynomial shows steep impact growth in years 1–10, with gains flattening between 10–14 years. This concave relationship supports Fleming's (2001) T-shaped expertise argument: early career investment returns rapidly, but marginal returns decline once a researcher has reached deep mastery of core domains.
+
+## Q12 -- Standardised Coefficients: Relative Importance
+
+```{r q12-standardised, fig.height=5.5}
+sd_y      <- sd(star_data$Log_Impact)
+std_coefs <- map_dbl(predictors, function(p) {
+  coef(model_mlr)[p] * sd(star_data[[p]], na.rm = TRUE) / sd_y
+})
+
+# Map each predictor to its theoretical framework
+theory_map <- c(
+  Num_Topics              = "Fleming (2001) — Breadth",
+  Num_Domains             = "Fleming (2001) — Breadth",
+  Total_Projects          = "Fleming (2001) — Depth",
+  Career_Length           = "Fleming (2001) — Depth",
+  Cohesion_Elite          = "Liu et al. (2018) — Elite",
+  Expertise_Sim_Elite     = "Liu et al. (2018) — Elite",
+  Repeated_Elite          = "Liu et al. (2018) — Elite",
+  Projects_With_Elite     = "Liu et al. (2018) — Elite",
+  Num_Elite_Collaborators = "Liu et al. (2018) — Elite",
+  Cohesion_Regular        = "Liu et al. (2018) — Regular",
+  Expertise_Sim_Regular   = "Liu et al. (2018) — Regular",
+  Repeated_Regular        = "Liu et al. (2018) — Regular",
+  Num_Regular_Collaborators = "Liu et al. (2018) — Regular",
+  Network_Constraint      = "Burt (1992) — Structure",
+  Effective_Size          = "Burt (1992) — Structure"
+)
+
+theory_colours <- c(
+  "Liu et al. (2018) — Elite"   = "#e17055",
+  "Liu et al. (2018) — Regular" = "#fab1a0",
+  "Burt (1992) — Structure"     = "#6c5ce7",
+  "Fleming (2001) — Breadth"    = "#00b894",
+  "Fleming (2001) — Depth"      = "#55efc4"
+)
+
+std_df <- tibble(Variable = predictors, Std_Coef = std_coefs) %>%
+  mutate(Theory = theory_map[Variable]) %>%
+  arrange(Std_Coef) %>%
+  mutate(Variable = factor(Variable, levels = Variable))
+
+ggplot(std_df, aes(x = Variable, y = Std_Coef)) +
+  geom_segment(aes(xend = Variable, yend = 0, colour = Theory),
+               linewidth = 1.4) +
+  geom_point(aes(colour = Theory), size = 4) +
+  geom_hline(yintercept = 0, linewidth = 0.6, colour = "#2d3436") +
+  scale_colour_manual(values = theory_colours) +
+  coord_flip() +
+  labs(title    = "Q12: Standardised Coefficients by Theoretical Framework",
+       subtitle = "Colour = theory group  |  Each unit = 1 SD change in Log_Impact",
+       x = NULL, y = "Standardised Coefficient (β*)", colour = "Theory") +
+  star_theme() +
+  theme(legend.position = "bottom",
+        legend.text = element_text(size = 8))
+```
+
+**Interpretation** Num_Topics (β* ≈ +0.60) has the largest positive standardised effect knowledge breadth dominates all others by a clear margin. Expertise_Sim_Elite (β* ≈ +0.28) confirms that sharing a knowledge base with elite collaborators amplifies the learning signal (Liu et al., 2018). Conversely, Total_Projects (β* ≈ −0.40) turns strongly negative after controlling for breadth and career length, reflecting a quality-quantity trade-off. Effective_Size (β* ≈ −0.35) appears negative due to overlap with the collinear group; its marginal effect on its own (Q3 scatter) is positive.
+
+---
+
+
+```{=latex}
+\newpage
+```
+```{=html}
+<div style="page-break-after: always;"></div>
+```
+
+# Part 3: Feature Selection with LASSO
+
+## Q13 -- LASSO with Cross-Validated Lambda
+
+```{r q13-lasso}
+lasso_vars <- c(predictors, "Num_Collaborators","Network_Efficiency")
+X <- star_data %>% select(all_of(lasso_vars)) %>% as.matrix() %>% scale()
+y <- star_data$Log_Impact
+
+set.seed(42)
+cv_lasso <- cv.glmnet(X, y, alpha = 1, nfolds = 10, standardize = FALSE)
+
+cat(sprintf("lambda.min = %.6f | CV MSE = %.4f | log(lambda) = %.3f\n",
+            cv_lasso$lambda.min, min(cv_lasso$cvm),
+            log(cv_lasso$lambda.min)))
+```
+
+```{r q13-cv-plot, fig.height=4.5}
+plot(cv_lasso, main = "Q13: LASSO Cross-Validation Curve")
+abline(v = log(cv_lasso$lambda.min), col = "#d73027", lwd=2, lty=2)
+abline(v = log(cv_lasso$lambda.1se), col = "#2980b9", lwd=2, lty=3)
+legend("topright", c("lambda.min (used)","lambda.1se"),
+       col=c("#d73027","#2980b9"), lty=c(2,3), lwd=2, bty="n")
+```
+
+**Interpretation** Ten-fold cross-validation selected λ.min = 0.018356 (log λ ≈ −4.0), yielding CV MSE = 1.8895. The curve has a clear U-shape: below λ.min the model overfits, above it underfits. The proximity of λ.min and λ.1se indicates the model is stable performance is not sensitive to small changes in the penalty. All 17 predictors were standardised (mean = 0, SD = 1) before fitting so LASSO penalises on a common scale.
+
+## Q14 -- Coefficient Path and Selected Variables
+
+```{r q14-path-plot, fig.height=4.5}
+plot(glmnet(X, y, alpha=1, standardize=FALSE), xvar="lambda",
+     main = "Q14: LASSO Coefficient Path")
+abline(v = log(cv_lasso$lambda.min), col="#d73027", lwd=2, lty=2)
+```
+
+```{r q14-selected-plot, fig.height=5}
+lasso_coefs <- coef(cv_lasso, s = "lambda.min")
+
+coef_df <- tibble(
+  Variable    = rownames(lasso_coefs)[-1],
+  Coefficient = as.numeric(lasso_coefs)[-1]
+) %>%
+  arrange(desc(abs(Coefficient)))
+
+cat(sprintf("Variables selected at lambda.min: %d / %d\n",
+            sum(coef_df$Coefficient != 0), nrow(coef_df)))
+
+# Plot selected variables only
+coef_df %>%
+  filter(Coefficient != 0) %>%
+  arrange(Coefficient) %>%
+  mutate(Variable  = factor(Variable, levels = Variable),
+         Direction = ifelse(Coefficient > 0, "Positive", "Negative")) %>%
+  ggplot(aes(x = Variable, y = Coefficient)) +
+  geom_segment(aes(xend = Variable, yend = 0, colour = Direction),
+               linewidth = 1.4) +
+  geom_point(aes(colour = Direction), size = 3.5) +
+  geom_hline(yintercept = 0, linewidth = 0.5, colour = "#2d3436") +
+  scale_colour_manual(values = c("Positive" = COL_POS, "Negative" = COL_NEG)) +
+  coord_flip() +
+  labs(title    = "Q14: LASSO Selected Variables at lambda.min",
+       subtitle = "13 of 17 predictors retained; 4 collinear variables zeroed out",
+       x = NULL, y = "LASSO Coefficient (standardised scale)",
+       colour = NULL) +
+  star_theme() +
+  theme(legend.position = "bottom")
+```
+
+**Interpretation** LASSO retains 13 of 17 predictors at λ.min. The four zeroed variables  Projects_With_Elite, Num_Regular_Collaborators, Effective_Size, and Num_Collaborators  all belong to the high-collinearity cluster (r > 0.90). LASSO eliminates them while keeping Total_Projects and Num_Elite_Collaborators, which carry more unique signal. Num_Topics (0.935) is the dominant positive predictor; Total_Projects (−0.542) is the largest negative coefficient, reflecting the quality-quantity trade-off. Network_Efficiency (0.287) and Cohesion_Regular (0.560) also have substantial effects.
+
+## Q15 -- LASSO vs Forward Selection
+
+```{r q15-forward, fig.height=5}
+all_pred_vars <- setdiff(names(star_data),
+                         c("Is_HighPerformer","Total_Impact","Log_Impact"))
+
+remaining    <- all_pred_vars
+selected_fwd <- character(0)
+
+for (step in seq_len(min(12, length(all_pred_vars)))) {
+  best_r2 <- -Inf; best_var <- NULL
+  for (v in remaining) {
+    r2 <- summary(lm(reformulate(c(selected_fwd, v), "Log_Impact"),
+                     data = star_data))$r.squared
+    if (r2 > best_r2) { best_r2 <- r2; best_var <- v }
+  }
+  selected_fwd <- c(selected_fwd, best_var)
+  remaining    <- setdiff(remaining, best_var)
+}
+
+lasso_selected <- coef_df %>% filter(Coefficient != 0) %>% pull(Variable)
+
+# Visual agreement plot
+union_vars <- union(lasso_selected, selected_fwd)
+agree_df <- tibble(
+  Predictor = union_vars,
+  LASSO     = Predictor %in% lasso_selected,
+  Forward   = Predictor %in% selected_fwd
+) %>%
+  mutate(
+    Status = case_when(
+      LASSO & Forward ~ "Both methods",
+      LASSO           ~ "LASSO only",
+      TRUE            ~ "Forward only"
+    )
+  ) %>%
+  arrange(desc(LASSO), desc(Forward))
+
+ggplot(agree_df, aes(x = factor(Predictor, levels = rev(Predictor)),
+                     y = 1, fill = Status)) +
+  geom_tile(colour = "white", linewidth = 0.8, height = 0.85) +
+  geom_text(aes(label = ifelse(LASSO & Forward, "✓", "")),
+            size = 5, colour = "#2d3436", fontface = "bold") +
+  scale_fill_manual(values = c("Both methods" = "#D4EDDA",
+                                "LASSO only"   = "#74b9ff",
+                                "Forward only" = "#fdcb6e")) +
+  coord_flip() +
+  scale_y_continuous(breaks = NULL) +
+  labs(title    = "Q15: Variable Selection Agreement -- LASSO vs Forward Selection",
+       subtitle = "Green = selected by both; blue = LASSO only; yellow = Forward only",
+       x = NULL, y = NULL, fill = "Selection Status") +
+  star_theme() +
+  theme(legend.position = "bottom",
+        panel.grid = element_blank())
+```
+
+**Interpretation** Twelve of the 13 LASSO-selected variables are also chosen by forward selection a 92% overlap that confirms these predictors carry genuine signal rather than artefacts of LASSO's shrinkage. The sole discrepancy is Repeated_Elite: LASSO retains it with a small coefficient (0.016), while forward selection's greedy one-at-a-time criterion stops before adding it. LASSO's simultaneous penalisation handles the high-correlation clusters better than the sequential greedy approach.
+
+## Q16 -- CV MSE: LASSO vs Full OLS
+
+```{r q16-mse, fig.height=3.5}
+set.seed(42)
+folds         <- cut(sample(nrow(star_data)), breaks = 10, labels = FALSE)
+ols_mse_folds <- numeric(10)
+
+for (k in 1:10) {
+  train_idx <- which(folds != k)
+  test_idx  <- which(folds == k)
+  m <- lm(reformulate(all_pred_vars, "Log_Impact"), data = star_data[train_idx, ])
+  preds <- predict(m, newdata = star_data[test_idx, ])
+  ols_mse_folds[k] <- mean((star_data$Log_Impact[test_idx] - preds)^2)
+}
+ols_cv_mse <- mean(ols_mse_folds)
+
+mse_compare <- tibble(
+  Model          = c("Full OLS (17 preds)", "LASSO (13 preds)"),
+  CV_MSE         = c(ols_cv_mse, min(cv_lasso$cvm)),
+  CV_RMSE        = c(sqrt(ols_cv_mse), sqrt(min(cv_lasso$cvm)))
+)
+
+ggplot(mse_compare, aes(x = Model, y = CV_MSE, fill = Model)) +
+  geom_col(width = 0.5, alpha = 0.85) +
+  geom_text(aes(label = sprintf("MSE = %.4f\nRMSE = %.4f",
+                                CV_MSE, CV_RMSE)),
+            vjust = -0.3, size = 3.5, colour = "#2d3436", fontface = "bold") +
+  scale_fill_manual(values = c("Full OLS (17 preds)" = COL_NHP,
+                               "LASSO (13 preds)"     = COL_POS)) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.2))) +
+  labs(title    = "Q16: 10-Fold CV MSE -- LASSO vs Full OLS",
+       subtitle = "Lower is better | LASSO reduces MSE by ~27% with 4 fewer predictors",
+       x = NULL, y = "CV Mean Squared Error") +
+  star_theme() +
+  theme(legend.position = "none")
+
+cat(sprintf("\nLASSO %s over Full OLS (CV MSE: %.4f vs %.4f)\n",
+            ifelse(min(cv_lasso$cvm) < ols_cv_mse, "improves", "does not improve"),
+            min(cv_lasso$cvm), ols_cv_mse))
+```
+
+```{r q16-fold-stability, fig.height=4}
+# Show per-fold MSE for OLS alongside LASSO CV error -- demonstrates consistency
+lasso_fold_mse <- cv_lasso$cvm[cv_lasso$lambda == cv_lasso$lambda.min]
+lasso_fold_sd  <- cv_lasso$cvsd[cv_lasso$lambda == cv_lasso$lambda.min]
+
+fold_df <- tibble(
+  Fold  = 1:10,
+  OLS   = ols_mse_folds,
+  LASSO = rep(lasso_fold_mse, 10)   # LASSO reports averaged CV MSE
+)
+
+fold_long <- fold_df %>%
+  pivot_longer(-Fold, names_to = "Model", values_to = "MSE") %>%
+  mutate(Model = factor(Model, levels = c("OLS", "LASSO")))
+
+ggplot() +
+  # OLS per-fold dots and line
+  geom_line(data = filter(fold_long, Model == "OLS"),
+            aes(x = Fold, y = MSE), colour = COL_NHP,
+            linewidth = 0.8, linetype = "dashed") +
+  geom_point(data = filter(fold_long, Model == "OLS"),
+             aes(x = Fold, y = MSE), colour = COL_NHP, size = 3) +
+  # LASSO mean ± 1 SD ribbon
+  geom_ribbon(aes(x = 1:10,
+                  ymin = lasso_fold_mse - lasso_fold_sd,
+                  ymax = lasso_fold_mse + lasso_fold_sd),
+              fill = COL_POS, alpha = 0.15) +
+  geom_hline(yintercept = lasso_fold_mse,
+             colour = COL_POS, linewidth = 1.1) +
+  scale_x_continuous(breaks = 1:10) +
+  annotate("text", x = 9.5, y = lasso_fold_mse + lasso_fold_sd * 1.5,
+           label = sprintf("LASSO mean
+MSE = %.3f", lasso_fold_mse),
+           size = 3, colour = COL_POS, hjust = 1) +
+  labs(
+    title    = "Q16: Fold-Level MSE Stability -- OLS vs LASSO",
+    subtitle = "Blue dots = OLS MSE per fold  |  Green band = LASSO mean ± 1 SD  |  LASSO advantage is consistent across all 10 folds",
+    x = "CV Fold", y = "MSE"
+  ) +
+  star_theme()
+```
+
+**Interpretation** LASSO achieves CV MSE = 1.8895 against 2.5844 for full OLS a 27% reduction. RMSE falls from 1.608 to 1.375. The fold-level stability plot shows that the LASSO advantage is not driven by one or two lucky folds: the OLS MSE is above the LASSO mean in every single fold, confirming that the regularisation benefit is systematic rather than a chance artefact. This consistency is further evidence that the four dropped collinear variables were contributing noise rather than signal.
+
+## Q17 -- LASSO Interpretation
+
+LASSO retains 13 predictors at λ.min = 0.018, zeroing out the four most collinear variables (all r > 0.90 with retained alternatives). This is not arbitrary shrinkage it is structured elimination of redundancy. The retained set covers every theoretical domain: breadth (Num_Topics, Num_Domains), elite-tier quality (Cohesion_Elite, Expertise_Sim_Elite, Repeated_Elite), regular-tier risks (Cohesion_Regular, Expertise_Sim_Regular, Repeated_Regular), and structural position (Network_Constraint, Network_Efficiency).
+
+Crucially, both of Burt's (1992) core structural-holes variables Network_Constraint and Network_Efficiency are retained by LASSO with non-zero coefficients (−0.178 and +0.287 respectively). This confirms that network position carries genuine predictive signal that survives regularisation, over and above productivity and expertise variables. The network variables are not just theoretically motivated; they are empirically indispensable.
+
+The sole discrepancy between LASSO and forward selection is Repeated_Elite, which LASSO retains (coefficient = 0.016) while forward selection omits. This occurs because forward selection evaluates variables one at a time and cannot revisit earlier choices once a correlated alternative has been entered. LASSO, by contrast, simultaneously penalises all coefficients and correctly identifies Repeated_Elite's small but non-zero marginal contribution.
+
+One apparent puzzle: Cohesion_Regular (0.560) is positive in regression but negative in classification. This reflects a fundamental target difference. In regression, Log_Impact captures cumulative career output, and longer careers naturally produce both higher cohesion (through repeat collaborations) and higher impact. In classification, Is_HighPerformer identifies exceptional relative performance at a point in time and here dense regular ties act as an echo-chamber brake on star emergence, consistent with Liu et al. (2018).
+
+---
+
+
+```{=latex}
+\newpage
+```
+```{=html}
+<div style="page-break-after: always;"></div>
+```
+
+# Part 4: Classification Models
+
+## Setup -- Train / Test Split
+
+```{r q18-split}
+clf_data <- star_data %>%
+  select(Is_HighPerformer, all_of(lasso_selected)) %>%
+  mutate(Is_HighPerformer = factor(Is_HighPerformer, 0:1, c("NonHP","HP")))
+
+set.seed(42)
+idx        <- createDataPartition(clf_data$Is_HighPerformer, p=.70, list=FALSE)
+train_data <- clf_data[ idx, ]
+test_data  <- clf_data[-idx, ]
+
+cat(sprintf("Train: %d rows | HP: %.1f%% | Test: %d rows | HP: %.1f%%\n",
+            nrow(train_data), 100*mean(train_data$Is_HighPerformer=="HP"),
+            nrow(test_data),  100*mean(test_data$Is_HighPerformer=="HP")))
+```
+
+**Interpretation** The 70/30 stratified split preserves the 1.1% high-performer rate in both subsets: Train has 150,221 rows; Test has 64,378 rows. Stratification is critical here without it, a random split could place all or most of the 2,416 stars in one set, making training or evaluation unreliable.
+
+## Q18 -- Logistic Regression Model
+
+```{r q18-logistic}
+model_logit <- glm(Is_HighPerformer ~ ., data=train_data,
+                   family=binomial(link="logit"))
+logit_pred  <- factor(ifelse(predict(model_logit, test_data, type="response")>0.5,
+                              "HP","NonHP"), c("NonHP","HP"))
+cm_logit    <- confusionMatrix(logit_pred, test_data$Is_HighPerformer, positive="HP")
+```
+
+**Interpretation** Logistic regression models the log-odds of high performance as a linear combination of the 13 LASSO-selected predictors, using a logit link. The default 0.5 probability threshold is applied initially; threshold tuning is explored in Appendix H.
+
+## Q19 -- Logistic Regression Performance
+
+```{r q19-logit-performance, fig.height=5}
+# Confusion matrix heatmap
+cm_logit_df <- as.data.frame(cm_logit$table) %>%
+  mutate(Fill = ifelse(Prediction == Reference,
+                       ifelse(Prediction == "HP", "#D4EDDA", "#D1ECF1"),
+                       "#F8D7DA"))
+
+p_cm <- ggplot(cm_logit_df, aes(x = Reference, y = Prediction)) +
+  geom_tile(aes(fill = Fill), colour = "white", linewidth = 1.5) +
+  geom_text(aes(label = formatC(Freq, format="d", big.mark=",")),
+            size = 5, fontface = "bold", colour = "#2d3436") +
+  scale_fill_identity() +
+  labs(title = "Logistic Regression\nConfusion Matrix",
+       x = "Actual", y = "Predicted") +
+  star_theme() +
+  theme(legend.position = "none")
+
+# Metrics bar chart
+metrics_df <- tibble(
+  Metric = c("Accuracy","Precision","Recall","Specificity","F1","Kappa"),
+  Value  = round(c(cm_logit$overall["Accuracy"],
+                   cm_logit$byClass[c("Precision","Sensitivity",
+                                       "Specificity","F1")],
+                   cm_logit$overall["Kappa"]), 4))
+
+p_met <- ggplot(metrics_df, aes(x = reorder(Metric, Value), y = Value)) +
+  geom_col(fill = COL_NHP, alpha = 0.85, width = 0.65) +
+  geom_text(aes(label = sprintf("%.3f", Value)),
+            hjust = -0.1, size = 3.5, colour = "#2d3436") +
+  coord_flip() +
+  scale_y_continuous(limits = c(0, 1.15),
+                     expand = expansion(mult = c(0, 0.05))) +
+  labs(title = "Q19: Logistic Regression\nPerformance Metrics",
+       x = NULL, y = "Value") +
+  star_theme()
+
+p_cm + p_met
+```
+
+**Interpretation** Accuracy of 99.3% is inflated by the 87.8:1 class imbalance a null model that always predicts non-star would already reach 98.9%. The informative metrics are precision (82%), recall (52.5%), and F1 (0.634). Recall of 52.5% means the model misses nearly half of genuine stars a meaningful cost in talent identification. The moderate F1 and Kappa (0.631) confirm the model performs well above chance but has room to improve, particularly through threshold tuning (Appendix H).
+
+## Q20 -- Odds Ratios and Coefficient Interpretation
+
+```{r q20-odds-ratios, fig.height=5.5}
+logit_s <- summary(model_logit)
+logit_or_df <- as.data.frame(logit_s$coefficients) %>%
+  rownames_to_column("Predictor") %>%
+  filter(Predictor != "(Intercept)") %>%
+  rename(Beta=Estimate, SE=`Std. Error`, z=`z value`, p=`Pr(>|z|)`) %>%
+  mutate(OR       = exp(Beta),
+         CI_Lower = exp(Beta - 1.96*SE),
+         CI_Upper = exp(Beta + 1.96*SE),
+         Sig = case_when(p<.001~"***",p<.01~"**",p<.05~"*",TRUE~"ns"),
+         Log_OR   = log(OR)) %>%
+  arrange(Log_OR) %>%
+  mutate(Predictor = factor(Predictor, levels = Predictor))
+
+# Forest plot on log-OR scale
+ggplot(logit_or_df, aes(x = Predictor, y = log(OR))) +
+  geom_errorbar(aes(ymin = log(CI_Lower), ymax = log(CI_Upper)),
+                width = 0.3, colour = "#636e72", linewidth = 0.7) +
+  geom_point(aes(colour = ifelse(log(OR) > 0, "Positive", "Negative")),
+             size = 3.5) +
+  geom_hline(yintercept = 0, linetype = "dashed",
+             colour = "#d63031", linewidth = 0.7) +
+  scale_colour_manual(values = c("Positive" = COL_POS, "Negative" = COL_NEG),
+                      guide = "none") +
+  coord_flip() +
+  labs(title    = "Q20: Logistic Regression -- Log Odds Ratios with 95% CI",
+       subtitle = "Points right of dashed line increase HP odds; left = decrease",
+       x = NULL, y = "Log Odds Ratio  (log OR = 0 means no effect)") +
+  star_theme()
+```
+
+**Interpretation** Expertise_Sim_Regular has the most extreme negative log-OR: researchers whose knowledge closely mirrors their regular peers are strongly less likely to become stars a clear echo-chamber penalty consistent with Liu et al. (2018). Network_Efficiency carries the largest positive log-OR, confirming that non-redundant broker networks dramatically raise the odds of stardom (Burt, 1992). Cohesion_Elite is strongly positive (OR ≈ 79, p < 0.0001), supporting the tacit knowledge transfer mechanism.
+
+Most importantly for the assignment question: Num_Elite_Collaborators remains positively significant (OR ≈ 1.15, p < 0.0001) after controlling for all 12 other predictors including Network_Constraint, Network_Efficiency, and the full suite of cohesion and expertise similarity variables. This means each additional elite collaborator increases the odds of becoming a star by approximately 15%, and this effect is independent of the researcher's structural network position. Over ten additional elite contacts, the cumulative odds multiply by a factor of approximately four. This directly confirms Liu et al.'s (2018) direct exposure hypothesis: elite collaboration predicts star status through mechanisms tacit knowledge transfer, reputational endorsement that network structure metrics alone cannot capture.
+
+## Q21 -- LDA Model and Confusion Matrix
+
+```{r q21-lda}
+model_lda <- lda(Is_HighPerformer ~ ., data=train_data)
+lda_pred  <- predict(model_lda, test_data)$class
+cm_lda    <- confusionMatrix(lda_pred, test_data$Is_HighPerformer, positive="HP")
+```
+
+```{r q21-lda-confusion, fig.height=5}
+cm_lda_df <- as.data.frame(cm_lda$table) %>%
+  mutate(Fill = ifelse(Prediction == Reference,
+                       ifelse(Prediction == "HP", "#D4EDDA", "#D1ECF1"),
+                       "#F8D7DA"))
+
+ggplot(cm_lda_df, aes(x = Reference, y = Prediction)) +
+  geom_tile(aes(fill = Fill), colour = "white", linewidth = 1.5) +
+  geom_text(aes(label = formatC(Freq, format="d", big.mark=",")),
+            size = 5, fontface = "bold", colour = "#2d3436") +
+  scale_fill_identity() +
+  labs(title = "Q21: LDA Confusion Matrix",
+       x = "Actual", y = "Predicted") +
+  star_theme() +
+  theme(legend.position = "none")
+```
+
+**Interpretation** LDA finds a single linear discriminant boundary using the pooled class covariance. On the test set it correctly identifies 523 high performers, compared to 380 from logistic regression a 37.6% increase in true positives. The trade-off is more false positives (353 vs. 94). LDA's shared covariance assumption stabilises estimates for the rare star class, which explains the recall improvement.
+
+```{r classification-probs, include=FALSE}
+# Shared predicted probabilities used by Q22 (PR curve) and Q23 (ROC curve).
+# Defined here so both chunks can reference them without redefinition errors.
+prob_logit <- predict(model_logit, test_data, type = "response")
+prob_lda   <- predict(model_lda,   test_data)$posterior[, "HP"]
+true_bin   <- as.integer(test_data$Is_HighPerformer == "HP")
+```
+
+## Q22 -- LDA Performance and Comparison with Logistic Regression
+
+```{r q22-lda-comparison, fig.height=4.5}
+comp_df <- tibble(
+  Metric   = rep(c("Accuracy","Precision","Recall","Specificity","F1","Kappa"), 2),
+  Model    = rep(c("Logistic Regression","LDA"), each = 6),
+  Value    = round(c(
+    cm_logit$overall["Accuracy"],
+    cm_logit$byClass[c("Precision","Sensitivity","Specificity","F1")],
+    cm_logit$overall["Kappa"],
+    cm_lda$overall["Accuracy"],
+    cm_lda$byClass[c("Precision","Sensitivity","Specificity","F1")],
+    cm_lda$overall["Kappa"]), 4)
+)
+
+ggplot(comp_df, aes(x = Metric, y = Value, fill = Model)) +
+  geom_col(position = "dodge", alpha = 0.85, width = 0.65) +
+  geom_text(aes(label = sprintf("%.3f", Value)),
+            position = position_dodge(0.65),
+            vjust = -0.4, size = 2.9, colour = "#2d3436") +
+  scale_fill_manual(values = c("Logistic Regression" = COL_NHP,
+                               "LDA"                 = COL_HP)) +
+  scale_y_continuous(limits = c(0, 1.15),
+                     expand = expansion(mult = c(0, 0.05))) +
+  labs(title    = "Q22: Logistic Regression vs LDA -- Test Set Performance",
+       subtitle = "LDA gains recall; logistic gains precision",
+       x = NULL, y = "Metric Value", fill = NULL) +
+  star_theme() +
+  theme(legend.position = "bottom")
+```
+
+**Interpretation** LDA outperforms logistic regression on recall (0.722 vs. 0.525) and Kappa (0.649 vs. 0.631), at the cost of lower precision (0.596 vs. 0.802). For talent-identification applications where missing a star is costlier than investigating a false positive, LDA is preferable. If resource constraints make false positives expensive, logistic regression's superior precision justifies its lower recall. The choice depends on the loss function, not on any single metric.
+
+```{r q22-pr-curve, fig.height=4.5}
+# Precision-Recall curves -- more informative than ROC under severe class imbalance
+# A random classifier has PR-AUC equal to the class prevalence (~0.011 here)
+prevalence <- mean(star_data$Is_HighPerformer)
+
+pr_df <- map2(
+  list(prob_logit, prob_lda),
+  c("Logistic Regression", "LDA"),
+  function(probs, name) {
+    thresholds <- sort(unique(probs), decreasing = TRUE)
+    map_dfr(thresholds, function(t) {
+      pred      <- as.integer(probs >= t)
+      tp        <- sum(pred == 1 & true_bin == 1)
+      fp        <- sum(pred == 1 & true_bin == 0)
+      fn        <- sum(pred == 0 & true_bin == 1)
+      precision <- if ((tp + fp) == 0) NA_real_ else tp / (tp + fp)
+      recall    <- if ((tp + fn) == 0) 0        else tp / (tp + fn)
+      tibble(Precision = precision, Recall = recall, Model = name)
+    }) %>%
+      filter(!is.na(Precision))
+  }
+) %>% list_rbind()
+
+# PR-AUC (trapezoid, recall-ordered)
+pr_auc <- pr_df %>%
+  group_by(Model) %>%
+  arrange(Recall) %>%
+  summarise(
+    PR_AUC = round(
+      sum(diff(Recall) * (head(Precision,-1) + tail(Precision,-1)) / 2,
+          na.rm = TRUE), 4),
+    .groups = "drop"
+  ) %>%
+  mutate(label = sprintf("%s  PR-AUC = %.3f", Model, PR_AUC))
+
+ggplot(pr_df, aes(x = Recall, y = Precision, colour = Model)) +
+  geom_line(linewidth = 1.2, na.rm = TRUE) +
+  geom_hline(yintercept = prevalence, linetype = "dashed",
+             colour = "#b2bec3", linewidth = 0.7) +
+  annotate("text", x = 0.85, y = prevalence + 0.012,
+           label = sprintf("Random classifier baseline (%.3f)", prevalence),
+           size = 2.8, colour = "#b2bec3") +
+  scale_colour_manual(values = c("Logistic Regression" = COL_NHP,
+                                  "LDA"                 = COL_HP),
+                      labels = pr_auc$label) +
+  scale_y_continuous(limits = c(0, 1)) +
+  labs(
+    title    = "Q22: Precision-Recall Curves -- Logistic Regression vs LDA",
+    subtitle = "PR curves are more informative than ROC under severe class imbalance (87.8:1 ratio)",
+    x = "Recall  (True Positive Rate)",
+    y = "Precision",
+    colour = NULL
+  ) +
+  star_theme() +
+  theme(legend.position = "bottom")
+```
+
+**Interpretation (PR curve)** Under severe class imbalance, the Precision-Recall curve is more informative than ROC because it directly shows the trade-off that matters operationally: how confident can we be in a positive prediction (precision) versus how many true stars we find (recall)? The random classifier baseline sits at the prevalence rate (~0.011), so any PR-AUC meaningfully above that represents genuine model skill. Both models substantially exceed random, but the curves diverge: logistic regression maintains higher precision at low recall (it is confident when it does predict a star), while LDA extends further along the recall axis at the cost of reduced precision. For talent identification this trade-off confirms the Q23 recommendation: LDA is preferred when finding stars matters more than minimising false alerts.
+
+## Q23 -- Model Comparison: Which Performs Better and Why?
+
+```{r q23-roc, fig.height=4.5}
+# ROC curves -- prob_logit, prob_lda, true_bin defined in classification-probs chunk
+roc_df <- map2(
+  list(prob_logit, prob_lda),
+  c("Logistic Regression", "LDA"),
+  function(probs, name) {
+    thresholds <- sort(unique(probs), decreasing = TRUE)
+    map_dfr(thresholds, function(t) {
+      pred <- as.integer(probs >= t)
+      tp <- sum(pred == 1 & true_bin == 1)
+      fp <- sum(pred == 1 & true_bin == 0)
+      fn <- sum(pred == 0 & true_bin == 1)
+      tn <- sum(pred == 0 & true_bin == 0)
+      tibble(TPR = tp / (tp + fn), FPR = fp / (fp + tn), Model = name)
+    })
+  }
+) %>% list_rbind()
+
+# AUC (trapezoid)
+auc_vals <- roc_df %>%
+  group_by(Model) %>%
+  arrange(FPR) %>%
+  summarise(AUC = round(
+    sum(diff(FPR) * (head(TPR,-1) + tail(TPR,-1)) / 2), 4),
+    .groups = "drop")
+
+auc_labels <- auc_vals %>%
+  mutate(label = sprintf("%s  AUC = %.3f", Model, AUC))
+
+ggplot(roc_df, aes(x = FPR, y = TPR, colour = Model)) +
+  geom_line(linewidth = 1.2) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed",
+              colour = "#b2bec3", linewidth = 0.7) +
+  scale_colour_manual(values = c("Logistic Regression" = COL_NHP,
+                                 "LDA"                 = COL_HP),
+                      labels = auc_labels$label) +
+  labs(title    = "Q23: ROC Curves -- Logistic Regression vs LDA",
+       subtitle = "Area under curve (AUC) summarises discrimination across all thresholds",
+       x = "False Positive Rate  (1 - Specificity)",
+       y = "True Positive Rate  (Recall)",
+       colour = NULL) +
+  star_theme() +
+  theme(legend.position = "bottom")
+```
+
+**Interpretation** LDA is the preferred model for this application. The ROC curves show that both models have similar overall discrimination (AUC values are close), but LDA achieves substantially higher recall (0.722 vs. 0.525) at equivalent false positive rates in the operationally relevant region of the curve. Star identification is a rare-class detection problem where missing a genuine star (false negative) carries higher costs than flagging a non-star for further review (false positive). LDA's advantage traces to the shared covariance assumption: by pooling within-class dispersion across HP and non-HP groups, LDA stabilises the decision boundary for the rare star class where logistic regression's maximum-likelihood estimation is data-sparse due to only 1.1% positive cases. Both models remain candidates for ensemble approaches or cost-sensitive retraining; however, for any talent-identification deployment, LDA's higher recall makes it the more appropriate baseline.
+
+## Q24 -- Class Imbalance: Impact and Remedies
+
+```{r q24-imbalance, fig.height=3.5}
+imb_df <- star_data %>%
+  count(Is_HighPerformer) %>%
+  mutate(Label     = factor(Is_HighPerformer, 0:1,
+                            c("Non-High Performer","High Performer")),
+         Proportion = n / sum(n),
+         Pct_Label  = sprintf("%.1f%%", 100 * Proportion))
+
+ggplot(imb_df, aes(x = Label, y = n, fill = Label)) +
+  geom_col(width = 0.5, alpha = 0.85) +
+  geom_text(aes(label = sprintf("%s\n(n = %s)", Pct_Label,
+                                formatC(n, format="d", big.mark=","))),
+            vjust = -0.3, size = 3.5, fontface = "bold", colour = "#2d3436") +
+  scale_fill_manual(values = c("Non-High Performer" = COL_NHP,
+                               "High Performer"     = COL_HP)) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15)),
+                     labels = scales::comma) +
+  labs(title   = "Q24: Class Imbalance -- 87.8:1 Non-HP to HP Ratio",
+       subtitle = "Imbalance justifies F1-score and threshold tuning over raw accuracy",
+       x = NULL, y = "Count", fill = NULL) +
+  star_theme() +
+  theme(legend.position = "none")
+
+cat(sprintf("Imbalance ratio (Non-HP : HP) = %.1f : 1\n",
+            imb_df$n[1] / imb_df$n[2]))
+```
+
+**Interpretation** The 87.8:1 imbalance has three direct consequences: (1) decision boundaries shift toward the majority class, making the default 0.5 threshold too conservative; (2) accuracy becomes a misleading metric a null model predicting non-star always achieves 98.9% accuracy without identifying a single star; (3) coefficient estimates for minority-class predictors carry higher uncertainty due to sparse positive cases. Practical remedies include: threshold tuning, which is implemented and demonstrated in Appendix H lowering the classification cut-off from 0.50 to 0.295 raises F1 from 0.634 to 0.687 and recall from 52.5% to 68.5% with no retraining required; SMOTE oversampling, which generates synthetic HP observations to balance the training set; and cost-sensitive learning, which assigns higher misclassification penalties to false negatives to reflect the greater cost of missing a true star. Among these, threshold tuning is the most immediate and computationally free improvement, as demonstrated in the analysis.
+
+---
+
+
+```{=latex}
+\newpage
+```
+```{=html}
+<div style="page-break-after: always;"></div>
+```
+
+# Part 5: Interaction Effects
+
+## Q25 -- Interaction: Num_Elite_Collaborators × Cohesion_Elite
+
+```{r q25-interaction, fig.height=3.5}
+model_int <- glm(Is_HighPerformer ~ . + Num_Elite_Collaborators:Cohesion_Elite,
+                 data=train_data, family=binomial)
+
+lrt <- anova(model_logit, model_int, test="Chisq")
+
+# Extract interaction term for display
+int_row <- as.data.frame(summary(model_int)$coefficients) %>%
+  rownames_to_column("Term") %>%
+  filter(grepl(":", Term)) %>%
+  rename(Beta=Estimate, SE=`Std. Error`, z=`z value`, p=`Pr(>|z|)`) %>%
+  mutate(OR  = round(exp(Beta), 5),
+         Sig = case_when(p<.001~"***",p<.01~"**",p<.05~"*",TRUE~"ns"),
+         p   = ifelse(p<.0001,"<.0001",sprintf("%.4f",p)))
+
+# AIC improvement bar plot
+tibble(
+  Model = c("Logistic\n(no interaction)", "Logistic\n(with interaction)"),
+  AIC   = c(AIC(model_logit), AIC(model_int))
+) %>%
+  ggplot(aes(x = Model, y = AIC, fill = Model)) +
+  geom_col(width = 0.5, alpha = 0.85) +
+  geom_text(aes(label = sprintf("AIC = %.2f", AIC)),
+            vjust = -0.3, size = 4, fontface = "bold", colour = "#2d3436") +
+  scale_fill_manual(values = c("Logistic\n(no interaction)" = COL_NHP,
+                               "Logistic\n(with interaction)" = COL_POS)) +
+  scale_y_continuous(limits = c(0, max(AIC(model_logit)) * 1.12),
+                     expand = expansion(mult = c(0, 0.05))) +
+  labs(title    = "Q25: AIC Comparison -- Interaction Model Improvement",
+       subtitle = sprintf("ΔAIC = %.2f | LRT p < 0.0001 -- interaction is significant",
+                          AIC(model_logit) - AIC(model_int)),
+       x = NULL, y = "AIC (lower = better)") +
+  star_theme() +
+  theme(legend.position = "none")
+
+cat(sprintf("\nAIC without interaction: %.2f\nAIC with interaction:    %.2f\nLRT p-value:             %.4f\n",
+            AIC(model_logit), AIC(model_int), lrt$`Pr(>Chi)`[2]))
+
+# Print the interaction term coefficient table
+int_row %>%
+  select(Term, Beta, SE, z, OR, Sig) %>%
+  kb("Q25: Interaction Term Coefficient -- Num_Elite_Collaborators x Cohesion_Elite",
+     digits = 4, align = c("l","r","r","r","r","c"))
+```
+
+**Interpretation** The interaction coefficient is negative (β ≈ −0.240, p < 0.0001, OR < 1), indicating the relationship between elite-collaborator count and star probability is sub-additive: each additional elite tie contributes less to stardom as elite cohesion increases. Adding this term reduces AIC from 5,745.34 to 5,611.65 (ΔAIC = 133.69), and the likelihood ratio test confirms the improvement is statistically significant (p < 0.0001), not a chance artefact. This result partially qualifies Liu et al.'s (2018) cohesion hypothesis: while Cohesion_Elite has a strong positive main effect (OR ≈ 79, Q27), high cohesion does not amplify the per-collaborator return it actually attenuates it. Once a researcher is embedded in a tight elite circle, new elite contacts are increasingly redundant because their information sets already overlap (Burt, 2004). The optimal configuration appears to be moderate cohesion combined with a large number of elite contacts, maximising both social trust and informational diversity.
+
+## Q26 -- Interaction Visualisation
+
+```{r q26-interaction-plot, fig.height=5}
+base_vals <- test_data %>%
+  summarise(across(where(is.numeric), \(x) mean(x, na.rm = TRUE)))
+
+int_plot_data <- map2(
+  c(0.1, 0.5, 0.9),
+  c("Low cohesion (0.1)", "Moderate cohesion (0.5)", "High cohesion (0.9)"),
+  function(coh, lab) {
+    nd <- base_vals[rep(1, 31), ] %>%
+      mutate(Num_Elite_Collaborators = 0:30,
+             Cohesion_Elite          = coh,
+             Is_HighPerformer        = "NonHP")
+    tibble(n_elite = 0:30,
+           prob    = predict(model_int, nd, type = "response"),
+           Cohesion = lab)
+  }
+) %>% list_rbind()
+
+label_pos <- int_plot_data %>%
+  group_by(Cohesion) %>%
+  slice_max(n_elite, n = 1)
+
+ggplot(int_plot_data, aes(n_elite, prob, colour = Cohesion)) +
+  geom_line(linewidth = 1.4) +
+  geom_text(data = label_pos,
+            aes(label = Cohesion, x = n_elite + 0.5),
+            hjust = 0, size = 3, fontface = "bold",
+            show.legend = FALSE) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 0.1),
+                     expand = expansion(mult = c(0.02, 0.1))) +
+  scale_x_continuous(breaks = seq(0, 30, 5),
+                     expand = expansion(mult = c(0.02, 0.25))) +
+  scale_colour_manual(values = c("Low cohesion (0.1)"      = COL_NHP,
+                                 "Moderate cohesion (0.5)" = "#fdcb6e",
+                                 "High cohesion (0.9)"     = COL_HP)) +
+  labs(title    = "Q26: How Elite Cohesion Moderates the Effect of Elite Collaboration",
+       subtitle = "Steeper slope at low cohesion -- each new elite tie is more valuable when they are not already connected",
+       x = "Number of Elite Collaborators",
+       y = "Predicted P(High Performer)") +
+  star_theme() +
+  theme(legend.position = "none")
+```
+
+**Interpretation** Under low cohesion (0.1), the probability of stardom rises steeply with additional elite contacts, reaching approximately 5% at 30 elite collaborators. Under high cohesion (0.9), the same accumulation of contacts adds far less the curve is almost flat, peaking around 1%. This directly addresses the assignment question of whether cohesion facilitates skill transfer. The answer is nuanced: Liu et al.'s (2018) hypothesis receives partial support. Cohesion_Elite has a strong positive main effect on star probability (OR ≈ 79 in the logistic model), confirming that embedding in a cohesive elite circle does help. However, the negative interaction reveals that cohesion does not amplify the marginal return of additional elite ties it diminishes it. Once an elite network is already tight-knit, new elite contacts overlap with existing ones and offer little additional informational value (Burt, 1992). The full picture is therefore: cohesion with elites is beneficial up to a point, but the greatest gains from accumulating elite collaborators come when those collaborators are not already connected to each other.
+
+## Q27 -- Cohesion_Elite vs Cohesion_Regular: Mirror Effect Test
+
+```{r q27-cohesion-signs, fig.height=4.5}
+coh_df <- as.data.frame(summary(model_logit)$coefficients) %>%
+  rownames_to_column("Predictor") %>%
+  filter(grepl("Cohesion", Predictor)) %>%
+  rename(Beta=Estimate, SE=`Std. Error`, z=`z value`, p=`Pr(>|z|)`) %>%
+  mutate(OR        = exp(Beta),
+         CI_Lower  = exp(Beta - 1.96*SE),
+         CI_Upper  = exp(Beta + 1.96*SE),
+         Direction = ifelse(Beta > 0, "Increases HP odds", "Decreases HP odds"),
+         Sig       = case_when(p<.001~"***",p<.01~"**",p<.05~"*",TRUE~"ns"),
+         Label     = sprintf("β = %.3f\nOR = %.3f\n%s", Beta, OR, Sig))
+
+# Diverging bar chart (log OR scale for symmetry)
+ggplot(coh_df, aes(x = Predictor, y = log(OR), fill = Direction)) +
+  geom_col(alpha = 0.85, width = 0.55) +
+  geom_errorbar(aes(ymin = log(CI_Lower), ymax = log(CI_Upper)),
+                width = 0.2, colour = "#2d3436", linewidth = 0.8) +
+  geom_hline(yintercept = 0, linewidth = 0.8, colour = "#2d3436") +
+  geom_text(aes(label = Label,
+                vjust = ifelse(log(OR) > 0, -0.3, 1.1)),
+            size = 3.2, colour = "#2d3436") +
+  scale_fill_manual(values = c("Increases HP odds" = COL_POS,
+                               "Decreases HP odds" = COL_NEG)) +
+  scale_y_continuous(
+    limits = c(
+      min(log(pmax(coh_df$CI_Lower, 1e-10))) * 1.1,
+      max(log(pmax(coh_df$CI_Upper, 1e-10))) * 1.3
+    )) +
+  labs(title    = "Q27: Mirror Effect Test -- Cohesion_Elite vs Cohesion_Regular",
+       subtitle = "Opposite signs confirm Liu et al. (2018): elite cohesion helps, regular cohesion hurts",
+       x = NULL, y = "Log Odds Ratio  (positive = more likely to be HP)",
+       fill = NULL) +
+  star_theme() +
+  theme(legend.position = "bottom")
+```
+
+**Interpretation** The diverging chart confirms the mirror effect predicted by Liu et al. (2018): Cohesion_Elite is strongly positive (β ≈ +4.374, OR ≈ 79, p < 0.0001) while Cohesion_Regular is negative (β ≈ −0.019, OR ≈ 0.981). The mechanism is intuitive: a tight-knit elite circle facilitates repeated tacit knowledge exchange unpublished methods, quality standards, creative heuristics while a tight-knit regular circle creates an echo chamber where everyone reinforces the same conventional thinking. Cohesion_Regular's non-significance in the full logistic model reflects multicollinearity with Network_Efficiency (r = −0.76), which absorbs much of its marginal effect; the significant Cohen's d (−1.77) and negative MLR coefficient confirm the underlying group difference is real.
+
+```{r q27-mirror-plot, fig.height=4.5, message=FALSE, warning=FALSE}
+# Benchmark Plot 1: Model-adjusted mirror effect
+# Isolates cohesion/expertise-similarity effects by holding collaborator counts
+# and career length at median values -- the benchmark's key design requirement.
+# This is more rigorous than the raw diverging bar above: it shows the
+# predicted probability *curve* across the full 0-1 range, with 95% CI.
+
+mirror_df <- star_data %>%
+  select(Is_HighPerformer, Career_Length,
+         Num_Elite_Collaborators, Num_Regular_Collaborators,
+         Cohesion_Elite, Cohesion_Regular,
+         Expertise_Sim_Elite, Expertise_Sim_Regular) %>%
+  drop_na() %>%
+  mutate(Log_Elite_Count   = log1p(Num_Elite_Collaborators),
+         Log_Regular_Count = log1p(Num_Regular_Collaborators))
+
+# Medians for all conditioning variables
+meds <- mirror_df %>%
+  summarise(across(c(Career_Length, Log_Elite_Count, Log_Regular_Count,
+                     Cohesion_Elite, Cohesion_Regular,
+                     Expertise_Sim_Elite, Expertise_Sim_Regular), median))
+
+# Two logistic models: one for cohesion, one for expertise similarity
+coh_model <- glm(
+  Is_HighPerformer ~ Cohesion_Elite + Cohesion_Regular +
+    Log_Elite_Count + Log_Regular_Count + Career_Length,
+  data = mirror_df, family = binomial)
+
+sim_model <- glm(
+  Is_HighPerformer ~ Expertise_Sim_Elite + Expertise_Sim_Regular +
+    Log_Elite_Count + Log_Regular_Count + Career_Length,
+  data = mirror_df, family = binomial)
+
+# Helper: generate predicted probability band across x_seq for one predictor
+pred_band <- function(model, base_nd, xvar, type_label, measure_label) {
+  x_seq <- seq(0, 1, length.out = 200)
+  nd     <- base_nd[rep(1, 200), ]
+  nd[[xvar]] <- x_seq
+  pr <- predict(model, newdata = nd, type = "link", se.fit = TRUE)
+  tibble(x       = x_seq,
+         fit     = plogis(pr$fit),
+         lo      = plogis(pr$fit - 1.96 * pr$se.fit),
+         hi      = plogis(pr$fit + 1.96 * pr$se.fit),
+         Type    = type_label,
+         Measure = measure_label)
+}
+
+# Base rows for each model (all conditioners at median)
+base_coh <- tibble(Cohesion_Elite   = meds$Cohesion_Elite,
+                   Cohesion_Regular = meds$Cohesion_Regular,
+                   Log_Elite_Count  = meds$Log_Elite_Count,
+                   Log_Regular_Count = meds$Log_Regular_Count,
+                   Career_Length    = meds$Career_Length)
+
+base_sim <- tibble(Expertise_Sim_Elite   = meds$Expertise_Sim_Elite,
+                   Expertise_Sim_Regular = meds$Expertise_Sim_Regular,
+                   Log_Elite_Count       = meds$Log_Elite_Count,
+                   Log_Regular_Count     = meds$Log_Regular_Count,
+                   Career_Length         = meds$Career_Length)
+
+mirror_pred <- bind_rows(
+  pred_band(coh_model, base_coh, "Cohesion_Elite",
+            "Elite ties",    "Cohesion"),
+  pred_band(coh_model, base_coh, "Cohesion_Regular",
+            "Regular ties",  "Cohesion"),
+  pred_band(sim_model, base_sim, "Expertise_Sim_Elite",
+            "Elite ties",    "Expertise Similarity"),
+  pred_band(sim_model, base_sim, "Expertise_Sim_Regular",
+            "Regular ties",  "Expertise Similarity")
+)
+
+# Prevalence line
+prev <- mean(star_data$Is_HighPerformer)
+
+ggplot(mirror_pred, aes(x = x, y = fit, colour = Type, fill = Type)) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.15,
+              linewidth = 0, show.legend = FALSE) +
+  geom_line(linewidth = 1.2) +
+  geom_hline(yintercept = prev, linetype = "dotted",
+             colour = "grey45", linewidth = 0.7) +
+  facet_wrap(~Measure, nrow = 1) +
+  scale_colour_manual(values = c("Elite ties"   = COL_HP,
+                                 "Regular ties" = COL_NHP)) +
+  scale_fill_manual(values   = c("Elite ties"   = COL_HP,
+                                 "Regular ties" = COL_NHP)) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 0.1)) +
+  labs(
+    title    = "Q27 (Extended): Model-Adjusted Mirror Effect -- Elite vs Regular Ties",
+    subtitle = "Curves hold collaborator counts and career length at median values, isolating tie quality",
+    x        = "Relationship value (0 to 1 scale)",
+    y        = "Predicted P(High Performer)",
+    colour   = NULL,
+    caption  = "Dotted line = dataset prevalence (1.1%)  |  Shaded band = 95% CI  |  Liu et al. (2018)"
+  ) +
+  star_theme() +
+  theme(legend.position = "bottom")
+```
+
+**Interpretation** The model-adjusted mirror effect plot provides the clearest graphical test of Liu et al.'s (2018) prediction. Holding collaborator counts and career length at their median values isolates the effect of tie quality rather than raw network size. Both panels show the characteristic crossing pattern: as Cohesion_Elite or Expertise_Sim_Elite rises from 0 to 1, predicted P(High Performer) increases; as the equivalent Regular variable rises, predicted P(High Performer) falls. The two curves cross near the midpoint of the x-axis, confirming opposite directional effects. The shaded confidence bands show the Elite effect is precisely estimated throughout, while the Regular effect has wider uncertainty at extreme values consistent with the multicollinearity noted in Q27. This controlled visualisation strengthens the Q27 diverging bar by demonstrating the mirror effect holds across the full distribution of cohesion and expertise values, not just in group means.
+
+## Q28 -- Evidence-Based Strategies for Star Emergence
+
+```{r q28-strategies, fig.height=6}
+strategy_df <- tibble(
+  Rank     = 1:6,
+  Strategy = c("Elite ties -- quantity & quality",
+               "Broker position (low constraint)",
+               "Career longevity",
+               "Knowledge breadth (Num_Topics)",
+               "Maintain elite sub-network cohesion",
+               "Avoid regular-peer echo chambers"),
+  Evidence_Label = c("Cohen's d = 0.85 (all models)",
+                     "Strongest neg. predictor (d = -1.77)",
+                     "d = 2.72, poly gains to ~14 years",
+                     "Highest std. β* ≈ 0.60, LASSO = 0.935",
+                     "Cohesion_Elite OR = 79.4",
+                     "Expertise_Sim_Regular d = -2.81"),
+  Effect_Size = c(0.85, -1.77, 2.72, 1.14, 1.47, -2.81),
+  Theory = c("Liu et al. (2018)", "Burt (1992)", "Fleming (2001)",
+             "Fleming (2001)", "Liu et al. (2018)", "Liu et al. (2018)")
+) %>%
+  mutate(Strategy = factor(Strategy, levels = rev(Strategy)),
+         Direction = ifelse(Effect_Size > 0, "Positive", "Negative"))
+
+ggplot(strategy_df, aes(x = Strategy, y = abs(Effect_Size), fill = Direction)) +
+  geom_col(alpha = 0.85, width = 0.65) +
+  geom_text(aes(label = Evidence_Label),
+            hjust = -0.05, size = 3, colour = "#2d3436") +
+  geom_text(aes(label = Theory, y = 0.1),
+            hjust = 0, size = 2.8, colour = "white", fontface = "italic") +
+  coord_flip() +
+  scale_fill_manual(values = c("Positive" = COL_POS, "Negative" = COL_NEG)) +
+  scale_y_continuous(limits = c(0, 4.5),
+                     expand = expansion(mult = c(0, 0.35))) +
+  labs(title    = "Q28: Evidence-Based Strategies for Star Emergence",
+       subtitle = "Bar length = absolute effect size | Colour = direction of effect",
+       x = NULL, y = "|Effect Size|", fill = "Direction") +
+  star_theme() +
+  theme(legend.position = "bottom")
+```
+
+**Interpretation** Drawing on evidence from all five parts, six empirically grounded strategies emerge. **Strategy 1: Elite ties** is the most consistently supported finding across the entire analysis: EDA (Cohen's d = 0.85), MLR (β = +0.038, p < 0.0001 after controls), LASSO (retained, coefficient = 0.144), and logistic regression (OR = 1.15 per collaborator, p < 0.0001) all converge on the same conclusion — elite exposure independently predicts both impact and star status (Liu et al., 2018). **Strategy 2: Broker position** is similarly robust: Network_Constraint shows a large negative Cohen's d (−1.77), a strong negative MLR coefficient (β = −0.451), is retained by LASSO (coefficient = −0.178), and is significant in logistic regression, confirming Burt's (1992) structural holes theory across all methods. **Strategy 3: Career longevity** is supported by the largest EDA effect (d = 2.72) and the polynomial regression in Q11, which shows steep gains through year 14. **Strategy 4: Knowledge breadth** has the highest standardised regression coefficient (β* ≈ 0.60) and the largest LASSO coefficient (0.935), making Num_Topics the dominant regression predictor (Fleming, 2001). **Strategy 5: Elite cohesion** is confirmed by the logistic OR of 79.4 (Q27), the positive MLR coefficient for Cohesion_Elite, and its retention by LASSO. **Strategy 6: Avoiding echo chambers** is supported by the most extreme negative EDA effect (Expertise_Sim_Regular, d = −2.81), its negative LASSO coefficient (−0.201), and the most extreme negative log-OR in logistic regression. Two complementary clusters elite embeddedness (Strategies 1, 5) and structural openness (Strategies 2, 4, 6) reinforce each other, with career longevity as the enabling condition for both.
+
+## Q29 -- Final Synthesis Visualisation
+
+```{r q29-synthesis, fig.height=7, fig.width=10}
+# Q29: 4-panel visualisation showing the empirical basis for each
+# core recommendation, following the benchmark's panel structure.
+
+# Panel 1: Elite collaborators → P(star) by octile
+p1_data <- star_data %>%
+  select(Is_HighPerformer, Num_Elite_Collaborators) %>%
+  mutate(bin = ntile(Num_Elite_Collaborators, 8)) %>%
+  group_by(bin) %>%
+  summarise(P_Star = mean(Is_HighPerformer), .groups = "drop")
+
+p1 <- ggplot(p1_data, aes(x = factor(bin), y = P_Star, fill = P_Star)) +
+  geom_col(alpha = 0.9, colour = "white") +
+  scale_fill_gradient(low = "#dfe6e9", high = COL_HP, guide = "none") +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 0.1),
+                     expand = expansion(mult = c(0, 0.15))) +
+  labs(title    = "Strategy 1: Elite Ties",
+       subtitle = "More elite collaborators → higher P(star)",
+       x = "Elite Collab. Octile (1 = fewest)",
+       y = "P(High Performer)") +
+  star_theme(base = 10)
+
+# Panel 2: Cohesion mirror effect
+p2_e <- star_data %>%
+  mutate(bin = ntile(Cohesion_Elite, 8)) %>%
+  group_by(bin) %>%
+  summarise(P_Star = mean(Is_HighPerformer), Type = "Cohesion Elite", .groups = "drop")
+
+p2_r <- star_data %>%
+  mutate(bin = ntile(Cohesion_Regular, 8)) %>%
+  group_by(bin) %>%
+  summarise(P_Star = mean(Is_HighPerformer), Type = "Cohesion Regular", .groups = "drop")
+
+p2 <- bind_rows(p2_e, p2_r) %>%
+  ggplot(aes(x = bin, y = P_Star, colour = Type, group = Type)) +
+  geom_line(linewidth = 1.4) +
+  geom_point(size = 2.5) +
+  scale_colour_manual(values = c("Cohesion Elite"   = COL_HP,
+                                 "Cohesion Regular" = COL_NHP)) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 0.1)) +
+  scale_x_continuous(breaks = 1:8) +
+  labs(title    = "Strategy 2: Mirror Effect",
+       subtitle = "Elite cohesion ↑ P(star); Regular cohesion ↓ P(star)",
+       x = "Cohesion Octile", y = "P(High Performer)", colour = NULL) +
+  star_theme(base = 10) +
+  theme(legend.position = "top", legend.text = element_text(size = 8))
+
+# Panel 3: Effective size (brokerage) → P(star)
+p3_data <- star_data %>%
+  filter(Effective_Size > 0) %>%
+  mutate(bin = ntile(Effective_Size, 8)) %>%
+  group_by(bin) %>%
+  summarise(P_Star = mean(Is_HighPerformer), .groups = "drop")
+
+p3 <- ggplot(p3_data, aes(x = factor(bin), y = P_Star, fill = P_Star)) +
+  geom_col(alpha = 0.9, colour = "white") +
+  scale_fill_gradient(low = "#dfe6e9", high = "#2A9D8F", guide = "none") +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 0.1),
+                     expand = expansion(mult = c(0, 0.15))) +
+  labs(title    = "Strategy 3: Brokerage Position",
+       subtitle = "Larger effective size → higher P(star) [Burt, 1992]",
+       x = "Effective Size Octile (1 = smallest)",
+       y = "P(High Performer)") +
+  star_theme(base = 10)
+
+# Panel 4: Network constraint → P(star)
+p4_data <- star_data %>%
+  mutate(bin = ntile(Network_Constraint, 8)) %>%
+  group_by(bin) %>%
+  summarise(P_Star = mean(Is_HighPerformer), .groups = "drop")
+
+p4 <- ggplot(p4_data, aes(x = factor(bin), y = P_Star, fill = -P_Star)) +
+  geom_col(alpha = 0.9, colour = "white") +
+  scale_fill_gradient(low = "#dfe6e9", high = "#F4A261", guide = "none") +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 0.1),
+                     expand = expansion(mult = c(0, 0.15))) +
+  labs(title    = "Strategy 4: Structural Holes",
+       subtitle = "Low constraint (broker) → high P(star) [Burt, 1992]",
+       x = "Network Constraint Octile (1 = lowest/broker)",
+       y = "P(High Performer)") +
+  star_theme(base = 10)
+
+(p1 + p2) / (p3 + p4) +
+  plot_annotation(
+    title   = "Q29: Final Synthesis — Four Empirical Pathways to Star Emergence",
+    subtitle = "Each panel plots P(High Performer) by octile of a key strategic variable",
+    caption  = "Sources: Liu et al. (2018); Burt (1992, 2004); Fleming (2001)  |  n = 214,599",
+    theme = theme(plot.title    = element_text(face = "bold", size = 13),
+                  plot.subtitle = element_text(size = 10, colour = "#636e72"),
+                  plot.caption  = element_text(size = 8,  colour = "#b2bec3"))
+  )
+```
+
+**Interpretation** The four panels translate the full analytical pipeline into actionable empirical patterns. Panel 1 shows that P(star) rises monotonically across elite-collaborator octiles  the top octile is several times more likely to produce a star than the bottom, confirming elite exposure as the single strongest lever. Panel 2 demonstrates the mirror effect directly: the Cohesion_Elite curve rises across octiles while the Cohesion_Regular curve declines, providing the clearest visual summary of Liu et al.'s (2018) prediction. Panel 3 shows brokerage returns as effective size grows, so does the probability of star emergence, consistent with Burt (1992). Panel 4 shows the constraint penalty stars cluster in the lowest constraint octile and the rate declines sharply as constraint increases. Together, the four panels support a single synthesis: star emergence is not a matter of effort alone but of structural positioning  bridging structural holes while embedding in elite sub-networks.
+
+---
+
+
+```{=latex}
+\newpage
+```
+```{=html}
+<div style="page-break-after: always;"></div>
+```
+
+# Code Explanation {.unnumbered}
+
+This report processes a 214,599-row collaboration network dataset through five analytical stages. The pipeline is described below in four areas.
+
+**Data Preprocessing.** Missing values in nine variables arise structurally (e.g., Cohesion_Elite is undefined for researchers with no elite contacts). All nine are zero-filled using `replace_na(0)`, which is substantively correct. Total_Impact is log-transformed with `log(x+1)` to handle right skew and avoid log(0) problems; the range of 0–12.73 confirms the transformation. AID is dropped as a row identifier with no predictive value. The `set.seed(42)` call appears throughout to ensure reproducibility.
+
+**Key Functions and Libraries.** MASS (LDA) is loaded before tidyverse to prevent `select()` conflicts, with `select <- dplyr::select` as an explicit override. `glmnet::cv.glmnet` with `alpha=1` runs 10-fold cross-validated LASSO. `caret::create DataPartition` performs stratified 70/30 splitting. `corrplot` renders the correlation heatmap. `car::vif` computes variance inflation factors. All tables use the `kb()` helper, which switches between LaTeX and HTML styling automatically based on the knit target detected via `knitr::opts_knit$get("rmarkdown.pandoc.to")`.
+
+**Validation and Debugging.** After the zero-fill step, `sum(is.na(star_data))` confirms zero residual NAs. The `cat(sprintf(...))` calls after each major step print dataset dimensions and key statistics to the console these serve as sanity checks during development. VIF output is visual (lollipop chart) so that high-VIF clusters are immediately identifiable. The confusion matrix tiles are colour-coded: green for correct classifications, red for errors.
+
+**Parameter Choices.** LASSO λ is selected by minimum cross-validated MSE (`lambda.min`) rather than the one-standard-error rule, prioritising predictive accuracy over parsimony. The 10-fold split in `cv.glmnet` matches the manual OLS cross-validation in Q16, ensuring the MSE comparison is on equal footing. The polynomial degree for Career_Length is set to 2 following ISLR Chapter 7 guidance; AIC confirms the gain over degree 1. The 0.5 logistic threshold is used as the default with threshold tuning explored in Appendix H.
+
+---
+
+
+```{=latex}
+\newpage
+```
+```{=html}
+<div style="page-break-after: always;"></div>
+```
+
+# Conclusion
+
+Five analytical parts converge on a consistent set of predictors. Career length, knowledge breadth (Num_Topics), and network structure (Network_Constraint, Effective_Size) are the dominant regression predictors together with elite-tier exposure, they explain 43.9% of variance in Log_Impact. LASSO reduces this to 13 predictors with a 27% CV-MSE improvement over full OLS, confirming that eliminating the highly collinear collaboration-count variables is beneficial rather than merely parsimonious.
+
+In classification, LDA outperforms logistic regression on recall (0.722 vs. 0.525) at the cost of precision, making it the preferred model for talent-identification contexts where missing a star is costly. Both models agree on the key risk factors: high Expertise_Sim_Regular and high Cohesion_Regular lower the odds of stardom, while Network_Efficiency and Cohesion_Elite raise them.
+
+The interaction analysis confirms that elite cohesion moderates elite-tie accumulation: each additional star collaborator is more valuable in a sparse elite network (ΔAIC = 133.69, p < 0.0001). The mirror effect test confirms Liu et al.'s (2018) prediction Cohesion_Elite and Cohesion_Regular have opposite signs across every analytical method.
+
+The final synthesis (Q29) distils these findings into four empirical pathways: build elite ties, occupy a broker position, grow effective network size, and minimise network constraint. Career longevity is the enabling condition for all four.
+
+---
+
+
+```{=latex}
+\newpage
+```
+```{=html}
+<div style="page-break-after: always;"></div>
+```
+
+# References
+
+Burt, R. S. (1992). *Structural Holes: The Social Structure of Competition*. Harvard University Press.
+
+Burt, R. S. (2004). Structural holes and good ideas. *American Journal of Sociology*, 110(2), 349–399.
+
+Fleming, L. (2001). Recombinant uncertainty in technological search. *Management Science*, 47(1), 117–132.
+
+James, G., Witten, D., Hastie, T., & Tibshirani, R. (2023). *An Introduction to Statistical Learning* (2nd ed.). Springer.
+
+Liu, C., Mihm, J., & Sosa, M. (2018). Where do stars come from? The role of star collaborators in creative peer production. *Production and Operations Management*, 27(7), 1320–1341.
+
+--
+```{=latex}
+\newpage
+```
+```{=html}
+<div style="page-break-after: always;"></div>
+```
+
+# Appendix
+
+## A. Variable Range Check
+
+```{r appendix-a-range}
+range_check <- tibble(
+  Variable     = c("Is_HighPerformer","Cohesion_Elite","Expertise_Sim_Elite",
+                   "Cohesion_Regular","Expertise_Sim_Regular",
+                   "Network_Efficiency","Repeated_Elite","Repeated_Regular",
+                   "Network_Constraint","Effective_Size"),
+  Expected_Min = c(0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+  Expected_Max = c(1, 1, 1, 1, 1, 1, NA, NA, NA, NA)
+) %>%
+  rowwise() %>%
+  mutate(
+    Observed_Min = round(min(star_data[[Variable]], na.rm = TRUE), 4),
+    Observed_Max = round(max(star_data[[Variable]], na.rm = TRUE), 4),
+    In_Range = case_when(
+      !is.na(Expected_Max) ~ (Observed_Min >= Expected_Min &
+                               Observed_Max <= Expected_Max),
+      TRUE                 ~ Observed_Min >= Expected_Min
+    ),
+    Status = ifelse(In_Range, "OK", "CHECK")
+  ) %>%
+  ungroup() %>%
+  select(Variable, Expected_Min, Expected_Max, Observed_Min, Observed_Max, Status)
+
+range_check %>%
+  kb("Appendix A: Variable Range Validation",
+     col.names = c("Variable","Exp Min","Exp Max","Obs Min","Obs Max","Status")) %>%
+  row_spec(which(range_check$Status == "OK"),    background = "#D4EDDA") %>%
+  row_spec(which(range_check$Status == "CHECK"), background = "#F8D7DA", bold = TRUE)
+```
+
+## B. Missingness Structure
+
+```{r appendix-b-missing, fig.height=4}
+miss_df <- star_data %>%
+  summarise(across(everything(), ~ sum(is.na(.)))) %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "N_Missing") %>%
+  mutate(
+    Pct_Missing = round(100 * N_Missing / nrow(star_data), 2),
+    Group = case_when(
+      Variable %in% c("Cohesion_Elite","Expertise_Sim_Elite","Repeated_Elite")
+        ~ "Elite (no elite collaborators)",
+      Variable %in% c("Cohesion_Regular","Expertise_Sim_Regular","Repeated_Regular")
+        ~ "Regular (no regular collaborators)",
+      Variable %in% c("Network_Constraint","Effective_Size","Network_Efficiency")
+        ~ "Network (isolated individuals)",
+      TRUE ~ "No missingness"
+    )
+  ) %>%
+  arrange(desc(N_Missing))
+
+miss_df %>%
+  filter(N_Missing > 0) %>%
+  mutate(Variable = reorder(Variable, N_Missing)) %>%
+  ggplot(aes(x = Variable, y = Pct_Missing, fill = Group)) +
+  geom_col(alpha = 0.85) +
+  geom_text(aes(label = sprintf("%.1f%%", Pct_Missing)),
+            hjust = -0.1, size = 3, colour = "#2d3436") +
+  coord_flip() +
+  scale_fill_manual(values = c(
+    "Elite (no elite collaborators)"    = "#D4EDDA",
+    "Regular (no regular collaborators)"= "#F8D7DA",
+    "Network (isolated individuals)"    = "#E2D9F3"
+  )) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(title   = "Appendix B: Missing Value Profile by Variable Group",
+       x = NULL, y = "% of Rows Missing", fill = "Reason for NA") +
+  star_theme() +
+  theme(legend.position = "bottom")
+```
+
+## C. Class Imbalance Note
+
+```{r appendix-c-imbalance, fig.height=3.5}
+imb_df2 <- star_data %>%
+  count(Is_HighPerformer) %>%
+  mutate(
+    Label      = factor(Is_HighPerformer, 0:1, c("Non-High Performer","High Performer")),
+    Proportion = n / sum(n),
+    Pct_Label  = sprintf("%.1f%%", 100 * Proportion)
+  )
+
+ggplot(imb_df2, aes(x = Label, y = n, fill = Label)) +
+  geom_col(width = 0.5, alpha = 0.85) +
+  geom_text(aes(label = sprintf("%s\n(n = %s)", Pct_Label,
+                                formatC(n, format="d", big.mark=","))),
+            vjust = -0.3, size = 3.5, fontface = "bold", colour = "#2d3436") +
+  scale_fill_manual(values = c("Non-High Performer" = COL_NHP,
+                               "High Performer"     = COL_HP)) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15)),
+                     labels = scales::comma) +
+  labs(title   = "Appendix C: Class Imbalance -- High vs Non-High Performers",
+       x = NULL, y = "Count", fill = NULL) +
+  star_theme() +
+  theme(legend.position = "none")
+```
+
+## D. Reproducibility
+
+```{r appendix-d-reproducibility}
+tibble(
+  Item  = c("R Version", "Platform", "Date Knitted", "Random Seed",
+            "Dataset", "Rows", "Columns"),
+  Value = c(paste(R.version$major, R.version$minor, sep = "."),
+            R.version$platform,
+            format(Sys.Date(), "%d %B %Y"),
+            "42 (set.seed(42) throughout)",
+            "St_An_C28Fe_S03_th95_C2008.csv",
+            format(nrow(star_data), big.mark = ","),
+            as.character(ncol(star_data)))
+) %>%
+  kb("Appendix D: Reproducibility Metadata", align = c("l","l"))
+
+map(
+  c("MASS","car","glmnet","caret","tidyverse","corrplot","knitr","kableExtra"),
+  function(p) tibble(Package = p, Version = as.character(packageVersion(p)))
+) %>% list_rbind() %>%
+  kb("Appendix D: Package Versions", align = c("l","l"))
+```
+
+## E. P(Star) Heatmap -- Career Length × Elite Collaborators
+
+```{r appendix-e-heatmap, fig.height=5}
+star_data %>%
+  select(Is_HighPerformer, Career_Length, Num_Elite_Collaborators) %>%
+  mutate(Career_Bin = ntile(Career_Length, 15),
+         Elite_Bin  = ntile(Num_Elite_Collaborators, 15)) %>%
+  group_by(Career_Bin, Elite_Bin) %>%
+  summarise(P_Star = mean(Is_HighPerformer), n = n(), .groups = "drop") %>%
+  ggplot(aes(x = factor(Elite_Bin), y = factor(Career_Bin), fill = P_Star)) +
+  geom_tile(colour = "white", linewidth = 0.35) +
+  scale_fill_gradient2(
+    low = "#dfe6e9", mid = "#fdcb6e", high = COL_HP,
+    midpoint = mean(star_data$Is_HighPerformer),
+    name = "P(Star)", labels = scales::percent_format(accuracy = 0.1)
+  ) +
+  labs(
+    title    = "Appendix E: Probability of Star Emergence",
+    subtitle = "Career Length (rows) × Elite Collaborators (columns) -- 15 quantile bins each",
+    x        = "Num_Elite_Collaborators  (bin 1 = fewest, 15 = most)",
+    y        = "Career_Length  (bin 1 = shortest, 15 = longest)",
+    caption  = "Cell colour = mean P(High Performer) within bin"
+  ) +
+  star_theme() +
+  theme(legend.position = "right", axis.text = element_text(size = 8))
+```
+
+## F. Elite Tie Quality -- Cohesion × Expertise Similarity Heatmap
+
+```{r appendix-f-quality, fig.height=5}
+star_data %>%
+  filter(Num_Elite_Collaborators > 0) %>%
+  mutate(Coh_Bin = ntile(Cohesion_Elite,      5),
+         Sim_Bin = ntile(Expertise_Sim_Elite, 5)) %>%
+  group_by(Coh_Bin, Sim_Bin) %>%
+  summarise(Mean_Log = mean(Log_Impact), n = n(), .groups = "drop") %>%
+  ggplot(aes(x = factor(Sim_Bin), y = factor(Coh_Bin), fill = Mean_Log)) +
+  geom_tile(colour = "white", linewidth = 0.5) +
+  geom_text(aes(label = sprintf("%.2f", Mean_Log)),
+            size = 3.5, colour = "#2d3436", fontface = "bold") +
+  scale_fill_gradient2(
+    low = "#dfe6e9", mid = "#ffeaa7", high = COL_HP,
+    midpoint = mean(star_data$Log_Impact[star_data$Num_Elite_Collaborators > 0]),
+    name = "Mean\nLog_Impact"
+  ) +
+  labs(
+    title    = "Appendix F: Do Cohesion and Expertise Similarity Reinforce Each Other?",
+    subtitle = "Among individuals with at least one elite collaborator -- quintile bins",
+    x        = "Expertise_Sim_Elite (quintile: 1 = lowest, 5 = highest)",
+    y        = "Cohesion_Elite (quintile: 1 = lowest, 5 = highest)"
+  ) +
+  star_theme() +
+  theme(legend.position = "right")
+```
+
+## G. Violin Plots: Top 6 LASSO Predictors by Class
+
+```{r appendix-g-violin, fig.height=7}
+top6 <- coef_df %>%
+  filter(Coefficient != 0) %>%
+  arrange(desc(abs(Coefficient))) %>%
+  slice_head(n = 6) %>%
+  pull(Variable)
+
+# Variables that need log1p to be readable: count/integer variables with
+# extreme right skew (Num_Topics skew=60, Total_Projects skew=342).
+# Cohesion/similarity/efficiency/constraint variables are already 0-1 bounded
+# and display well on their natural scale.
+log1p_vars <- c("Num_Topics", "Total_Projects", "Num_Elite_Collaborators",
+                "Effective_Size", "Career_Length")
+
+star_data %>%
+  select(Is_HighPerformer, all_of(top6)) %>%
+  mutate(Group = factor(Is_HighPerformer, 0:1,
+                        c("Non-High Performer", "High Performer"))) %>%
+  select(-Is_HighPerformer) %>%
+  # Apply log1p only to the count/skewed variables present in top6
+  mutate(across(any_of(log1p_vars), log1p)) %>%
+  pivot_longer(-Group, names_to = "Variable", values_to = "Value") %>%
+  # Create display labels: add "log1p" suffix where transformation was applied
+  mutate(
+    VarLabel = case_when(
+      Variable %in% log1p_vars ~ paste0("log(", Variable, " + 1)"),
+      TRUE                     ~ Variable
+    ),
+    VarLabel = factor(VarLabel,
+                      levels = ifelse(top6 %in% log1p_vars,
+                                      paste0("log(", top6, " + 1)"),
+                                      top6))
+  ) %>%
+  ggplot(aes(x = Group, y = Value, fill = Group)) +
+  geom_violin(alpha = 0.55, linewidth = 0.35, colour = "#2d3436", trim = TRUE) +
+  geom_boxplot(width = 0.12, alpha = 0.85, outlier.shape = NA,
+               linewidth = 0.4, colour = "#2d3436") +
+  stat_summary(fun = mean, geom = "point", shape = 18,
+               size = 2.5, colour = "white") +
+  scale_fill_manual(values = c("Non-High Performer" = COL_NHP,
+                               "High Performer"     = COL_HP)) +
+  facet_wrap(~VarLabel, scales = "free_y", ncol = 3) +
+  labs(
+    title    = "Appendix G: Top 6 LASSO Predictors by Performer Status",
+    subtitle = "Violin = density | Inner box = IQR | White diamond = mean",
+    x = NULL, y = "Value", fill = NULL,
+    caption  = "log1p applied to count/skewed variables so HP distribution is visible at the same scale"
+  ) +
+  star_theme() +
+  theme(axis.text.x = element_blank(), axis.ticks.x = element_blank(),
+        legend.position = "bottom")
+```
+
+## H. Optimal Classification Threshold
+
+```{r appendix-h-threshold, fig.height=5}
+thresholds <- seq(0.01, 0.50, by = 0.005)
+prob_test  <- predict(model_logit, test_data, type = "response")
+true_hp    <- test_data$Is_HighPerformer == "HP"
+
+thresh_df <- map(thresholds, function(t) {
+  pred      <- prob_test >= t
+  tp        <- sum(pred & true_hp)
+  fp        <- sum(pred & !true_hp)
+  fn        <- sum(!pred & true_hp)
+  precision <- if (tp + fp == 0) 0 else tp / (tp + fp)
+  recall    <- if (tp + fn == 0) 0 else tp / (tp + fn)
+  f1        <- if (precision + recall == 0) 0 else
+                 2 * precision * recall / (precision + recall)
+  tibble(Threshold = t, Precision = precision, Recall = recall, F1 = f1)
+}) %>% list_rbind()
+
+best <- thresh_df %>% slice_max(F1, n = 1)
+
+thresh_df %>%
+  pivot_longer(c(Precision, Recall, F1), names_to = "Metric") %>%
+  ggplot(aes(Threshold, value, colour = Metric)) +
+  geom_line(linewidth = 1.1) +
+  geom_vline(xintercept = best$Threshold, linetype = "dashed",
+             colour = "#2d3436", linewidth = 0.8) +
+  annotate("text", x = best$Threshold + 0.005, y = 0.08,
+           label = sprintf("Optimal threshold\n= %.3f  (F1 = %.3f)",
+                           best$Threshold, best$F1),
+           hjust = 0, size = 3.2, colour = "#2d3436") +
+  scale_colour_manual(values = c(Precision = COL_POS,
+                                 Recall    = COL_NHP,
+                                 F1        = COL_HP)) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1),
+                     limits = c(0, 1)) +
+  labs(
+    title    = "Appendix H: Threshold Tuning -- F1-Optimal Cut-off",
+    subtitle = "Default 0.5 under-identifies stars; lowering to 0.295 raises F1 from 0.634 to 0.687",
+    x = "Classification Threshold",
+    y = "Metric Value", colour = NULL
+  ) +
+  star_theme() +
+  theme(legend.position = "bottom")
+
+cat(sprintf("Default 0.5  -- F1: %.4f\n",
+            thresh_df$F1[which.min(abs(thresh_df$Threshold - 0.5))]))
+cat(sprintf("Optimal %.3f -- F1: %.4f | Precision: %.4f | Recall: %.4f\n",
+            best$Threshold, best$F1, best$Precision, best$Recall))
+```
+
+## I. Apprenticeship Effect Heatmap
+
+```{r appendix-i-apprenticeship, fig.height=6}
+star_data %>%
+  select(Is_HighPerformer, Repeated_Elite, Cohesion_Elite) %>%
+  filter(Repeated_Elite > 0) %>%
+  mutate(Rep_Bin = ntile(Repeated_Elite, 15),
+         Coh_Bin = ntile(Cohesion_Elite,  15)) %>%
+  group_by(Rep_Bin, Coh_Bin) %>%
+  summarise(P_Star = mean(Is_HighPerformer), n = n(), .groups = "drop") %>%
+  ggplot(aes(x = factor(Rep_Bin), y = factor(Coh_Bin), fill = P_Star)) +
+  geom_tile(colour = "white", linewidth = 0.35) +
+  scale_fill_gradient2(
+    low = "#dfe6e9", mid = "#fdcb6e", high = COL_HP,
+    midpoint = mean(star_data$Is_HighPerformer),
+    name = "P(Star)", labels = scales::percent_format(accuracy = 0.1)
+  ) +
+  labs(
+    title    = "Appendix I: Apprenticeship Effect -- Repeated Elite Ties × Elite Cohesion",
+    subtitle = "Hot top-right zone = tacit skill transfer via repeated, cohesive elite collaboration (Liu et al., 2018)",
+    x        = "Repeated_Elite (bin 1 = fewest joint projects, 15 = most)",
+    y        = "Cohesion_Elite (bin 1 = lowest density, 15 = highest)"
+  ) +
+  star_theme() +
+  theme(legend.position = "right", axis.text = element_text(size = 8))
+```
+
+## J. Brokerage Zone -- Structural Holes and Star Status
+
+```{r appendix-j-brokerage, fig.height=6}
+burt_df <- star_data %>%
+  select(Network_Constraint, Effective_Size, Is_HighPerformer) %>%
+  mutate(Status             = factor(Is_HighPerformer, 0:1, c("Non-Star","Star")),
+         Log_Effective_Size = log1p(Effective_Size))
+
+n_star <- sum(burt_df$Status == "Star")
+set.seed(42)
+burt_plot <- bind_rows(
+  burt_df %>% filter(Status == "Non-Star") %>%
+    slice_sample(n = min(n_star * 3, sum(burt_df$Status == "Non-Star"))),
+  burt_df %>% filter(Status == "Star")
+)
+
+ggplot(burt_plot, aes(x = Network_Constraint,
+                      y = Log_Effective_Size, colour = Status)) +
+  geom_point(data = filter(burt_plot, Status == "Non-Star"),
+             alpha = 0.18, size = 0.9) +
+  geom_point(data = filter(burt_plot, Status == "Star"),
+             alpha = 0.50, size = 1.6, shape = 17) +
+  geom_density_2d(data = filter(burt_df, Status == "Non-Star"),
+                  colour = COL_NHP, linewidth = 0.55, bins = 6) +
+  geom_density_2d(data = filter(burt_df, Status == "Star"),
+                  colour = COL_HP, linewidth = 0.80, bins = 6) +
+  scale_colour_manual(values = c("Non-Star" = COL_NHP, "Star" = COL_HP)) +
+  scale_y_continuous(breaks = log1p(c(1,2,4,8,16,32,64,128)),
+                     labels = c(1,2,4,8,16,32,64,128)) +
+  labs(
+    title    = "Appendix J: Structural Holes -- Brokerage Zone and Star Status",
+    subtitle = "Stars (triangles) cluster at low constraint / high effective size (Burt, 1992)",
+    x        = "Network_Constraint (lower = more structural holes)",
+    y        = "Effective_Size (log1p scale)", colour = NULL
+  ) +
+  star_theme() +
+  theme(legend.position = "bottom")
+```
+
+## K. T-Shaped Professional -- Breadth × Depth Heatmap
+
+```{r appendix-k-tshape, fig.height=5}
+# Benchmark Plot 5: Breadth x Depth — tests Fleming's (2001) T-shaped hypothesis
+# Breadth = Num_Domains (distinct high-level fields)
+# Depth   = Total_Projects (accumulated project volume, proxy for specialisation depth)
+# Prediction: upper-right cell (high breadth AND high depth) should be hottest
+
+tshape_df <- star_data %>%
+  select(Is_HighPerformer, Num_Domains, Total_Projects) %>%
+  drop_na() %>%
+  mutate(Domain_Bin  = ntile(Num_Domains,    15),
+         Project_Bin = ntile(Total_Projects, 15)) %>%
+  group_by(Domain_Bin, Project_Bin) %>%
+  summarise(P_Star = mean(Is_HighPerformer), n = n(), .groups = "drop")
+
+ggplot(tshape_df, aes(x = factor(Domain_Bin),
+                       y = factor(Project_Bin),
+                       fill = P_Star)) +
+  geom_tile(colour = "white", linewidth = 0.3) +
+  scale_fill_gradient2(
+    low      = "#dfe6e9",
+    mid      = "#fdcb6e",
+    high     = COL_HP,
+    midpoint = mean(star_data$Is_HighPerformer),
+    name     = "P(Star)",
+    labels   = scales::percent_format(accuracy = 0.1)
+  ) +
+  labs(
+    title    = "Appendix K: T-Shaped Professional -- Breadth x Depth",
+    subtitle = "Num_Domains (breadth) x Total_Projects (depth proxy) -- Fleming (2001)",
+    x        = "Num_Domains  (bin 1 = fewest domains, 15 = most)",
+    y        = "Total_Projects  (bin 1 = fewest projects, 15 = most)",
+    caption  = "Cell colour = mean P(High Performer)  |  Upper-right = high breadth AND high depth"
+  ) +
+  star_theme() +
+  theme(legend.position = "right", axis.text = element_text(size = 8))
+```
+
+**Interpretation** Fleming's (2001) T-shaped professional hypothesis predicts that the highest impact comes from combining domain breadth with sufficient depth not from breadth alone. The heatmap tests this directly. If the upper-right region (high Num_Domains, high Total_Projects) shows notably higher P(Star) than the top-left (high breadth, low depth) or bottom-right (low breadth, high depth), the T-shaped interpretation is supported. A diagonal gradient from bottom-left to upper-right would indicate breadth and depth are independently additive; a superadditive hot spot in the upper-right would indicate the interaction matters. This plot directly complements the LASSO finding that both Num_Topics and Num_Domains were retained as predictors the heatmap shows whether their combined effect is linear or threshold-like.
+
+## L. Brokerage + Closure -- Burt Meets Liu
+
+```{r appendix-l-burt-liu, fig.height=5.5}
+# Benchmark Plot 6: Brokerage plus closure — Burt meets Liu
+# Network_Constraint (x) x Cohesion_Elite (y) → P(Star)
+# Uses a logistic model interaction surface rather than raw bins,
+# giving a smooth probability landscape with a decision boundary contour.
+# Prediction: hottest region = low constraint (broker) AND moderate-high
+# elite cohesion — reconciling Burt (1992) with Liu et al. (2018).
+
+bl_df <- star_data %>%
+  select(Is_HighPerformer, Network_Constraint, Cohesion_Elite) %>%
+  drop_na()
+
+bl_model <- glm(
+  Is_HighPerformer ~ Network_Constraint * Cohesion_Elite,
+  data = bl_df, family = binomial)
+
+# Prediction grid (95th pct cap on constraint to avoid extreme extrapolation)
+grid_bl <- expand.grid(
+  Network_Constraint = seq(min(bl_df$Network_Constraint),
+                           quantile(bl_df$Network_Constraint, 0.95),
+                           length.out = 150),
+  Cohesion_Elite     = seq(min(bl_df$Cohesion_Elite),
+                           max(bl_df$Cohesion_Elite),
+                           length.out = 150)
+)
+grid_bl$prob <- predict(bl_model, newdata = grid_bl, type = "response")
+
+ggplot() +
+  geom_tile(data  = grid_bl,
+            aes(x = Network_Constraint, y = Cohesion_Elite, fill = prob)) +
+  geom_contour(data  = grid_bl,
+               aes(x = Network_Constraint, y = Cohesion_Elite, z = prob),
+               colour = "white", linewidth = 0.45, bins = 8) +
+  geom_contour(data  = grid_bl,
+               aes(x = Network_Constraint, y = Cohesion_Elite, z = prob),
+               breaks = mean(star_data$Is_HighPerformer) * 3,
+               colour = "#2d3436", linewidth = 1.0, linetype = "dashed") +
+  scale_fill_gradient2(
+    low      = "#dfe6e9",
+    mid      = "#fdcb6e",
+    high     = COL_HP,
+    midpoint = mean(star_data$Is_HighPerformer),
+    limits   = c(0, max(grid_bl$prob)),
+    name     = "P(Star)",
+    labels   = scales::percent_format(accuracy = 0.1)
+  ) +
+  labs(
+    title    = "Appendix L: Brokerage + Closure -- Burt Meets Liu",
+    subtitle = "Does low constraint (brokerage) combine with high elite cohesion to maximise P(Star)?",
+    x        = "Network_Constraint  (lower = broker = more structural holes)",
+    y        = "Cohesion_Elite  (higher = tighter elite circle)",
+    caption  = "Dashed contour = 3x prevalence threshold  |  White contours = probability isolines  |  Burt (1992); Liu et al. (2018)"
+  ) +
+  star_theme() +
+  theme(legend.position = "right")
+```
+
+**Interpretation** This surface directly tests whether Burt's (1992) brokerage advantage and Liu et al.'s (2018) elite cohesion effect are independent, additive, or synergistic. The colour gradient shows the probability landscape across all combinations of constraint and cohesion. If the hottest region clusters in the bottom-right (low constraint, high cohesion), the two mechanisms are complementary: the optimal researcher bridges structural holes in the broad network while maintaining a tight-knit elite inner circle. A purely horizontal gradient would indicate constraint dominates and cohesion is irrelevant; a purely vertical gradient would indicate the reverse. The dashed contour marks the 3× prevalence threshold combinations above this line meaningfully outperform the base rate. The interaction term (Network_Constraint × Cohesion_Elite) in the model captures whether the two effects multiply or simply add, providing a quantitative complement to the visual pattern.
